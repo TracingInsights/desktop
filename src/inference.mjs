@@ -38,18 +38,10 @@ function modelWantsReasoning(entry, modelId) {
 /**
  * Create the inference controller. `deps`:
  *   - registry        — custom provider registry ({ resolve, get })
- *   - codexInference  — Codex adapter ({ run })
- *   - xaiInference    — xAI adapter ({ run })
  *   - idleTimeoutMs / firstTokenTimeoutMs — timeout tuning
  */
 export function createInference(deps = {}) {
-  const {
-    registry,
-    codexInference,
-    xaiInference,
-    idleTimeoutMs,
-    firstTokenTimeoutMs
-  } = deps;
+  const { registry, idleTimeoutMs, firstTokenTimeoutMs } = deps;
 
   // Request ids are chosen by the page, so they are scoped per sender (the
   // main and quick-ask windows may both use the same id).
@@ -78,20 +70,6 @@ export function createInference(deps = {}) {
 
   /** Resolve a `providerId` to a runnable adapter function. */
   function resolveAdapter(providerId) {
-    if (providerId === 'codex') {
-      return {
-        async invoke(input) {
-          return codexInference.run(input);
-        }
-      };
-    }
-    if (providerId === 'xai-oauth') {
-      return {
-        async invoke(input) {
-          return xaiInference.run(input);
-        }
-      };
-    }
     if (typeof providerId === 'string' && providerId.startsWith('custom:')) {
       const resolved = registry?.resolve(providerId);
       if (!resolved) {
@@ -145,11 +123,7 @@ export function createInference(deps = {}) {
   }
 
   function validateProviderId(providerId) {
-    return (
-      providerId === 'codex' ||
-      providerId === 'xai-oauth' ||
-      (typeof providerId === 'string' && providerId.startsWith('custom:'))
-    );
+    return typeof providerId === 'string' && providerId.startsWith('custom:');
   }
 
   async function generate(input) {

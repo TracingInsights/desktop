@@ -1,11 +1,15 @@
 import { describe, test, expect } from 'bun:test';
 import { createInference } from './inference.mjs';
+import {
+  completionsSse,
+  completionsExpected
+} from './protocols/__fixtures__/sse-traces.mjs';
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function makeInference(overrides = {}) {
+function makeInference() {
   return createInference({
     registry: {
       resolve: (id) =>
@@ -19,37 +23,49 @@ function makeInference(overrides = {}) {
               apiKey: 'sk-test'
             }
           : null
-    },
-    codexInference: {
-      run: async ({ stream, onDelta, signal }) => {
-        if (stream) {
-          onDelta?.('a');
-          onDelta?.('b');
-          return {
-            ok: true,
-            text: 'ab',
-            usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 }
-          };
-        }
-        if (signal?.aborted) return { ok: false, error: { code: 'aborted' } };
-        return { ok: true, text: 'done' };
-      }
-    },
-    xaiInference: {
-      run: async () => ({ ok: true, text: 'xai' })
-    },
-    ...overrides
+    }
   });
 }
 
+/** A chat-completions server that answers `done` as plain JSON. */
+const jsonFetch = async () =>
+  new Response(
+    JSON.stringify({
+      choices: [{ message: { content: 'done' }, finish_reason: 'stop' }]
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+
+/** A chat-completions server that streams the recorded SSE trace. */
+const sseFetch = async () =>
+  new Response(completionsSse, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' }
+  });
+
+/** A server that never answers; the request ends only when it is aborted. */
+function hangingFetch(signals) {
+  return (_url, init) => {
+    signals.push(init.signal);
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener(
+        'abort',
+        () => reject(new DOMException('aborted', 'AbortError')),
+        { once: true }
+      );
+    });
+  };
+}
+
 describe('inference dispatcher', () => {
-  test('generates through the codex adapter and returns the envelope', async () => {
+  test('generates through a custom provider and returns the envelope', async () => {
     const inference = makeInference();
     const result = await inference.generate({
-      providerId: 'codex',
-      model: 'gpt-5.5',
+      providerId: 'custom:ok',
+      model: 'm',
       messages: [],
-      requestId: 'req-1'
+      requestId: 'req-1',
+      fetchImpl: jsonFetch
     });
     expect(result.ok).toBe(true);
     expect(result.text).toBe('done');
@@ -59,10 +75,11 @@ describe('inference dispatcher', () => {
     const inference = makeInference();
     const events = [];
     await inference.stream({
-      providerId: 'codex',
-      model: 'gpt-5.5',
+      providerId: 'custom:ok',
+      model: 'm',
       messages: [],
       requestId: 'req-2',
+      fetchImpl: sseFetch,
       send: (channel, payload) => events.push({ channel, payload })
     });
     // The relay batches deltas on a timer; flush synchronously is not
@@ -70,33 +87,25 @@ describe('inference dispatcher', () => {
     await delay(100);
     const end = events.find((e) => e.channel === 'inference:end');
     expect(end).toBeTruthy();
-    expect(end.payload.text).toBe('ab');
-    expect(end.payload.usage.outputTokens).toBe(2);
+    expect(end.payload.text).toBe(completionsExpected.text);
+    expect(end.payload.usage.outputTokens).toBe(
+      completionsExpected.usage.outputTokens
+    );
     const chunks = events.filter((e) => e.channel === 'inference:chunk');
-    expect(chunks.map((c) => c.payload.delta).join('')).toBe('ab');
+    expect(chunks.map((c) => c.payload.delta).join('')).toBe(
+      completionsExpected.text
+    );
   });
 
   test('abort marks a generate as aborted', async () => {
-    let signalSeen;
-    const inference = makeInference({
-      codexInference: {
-        run: async ({ signal }) => {
-          signalSeen = signal;
-          return new Promise((resolve) => {
-            signal.addEventListener(
-              'abort',
-              () => resolve({ ok: false, error: { code: 'aborted' } }),
-              { once: true }
-            );
-          });
-        }
-      }
-    });
+    const signals = [];
+    const inference = makeInference();
     const promise = inference.generate({
-      providerId: 'codex',
+      providerId: 'custom:ok',
       model: 'm',
       messages: [],
-      requestId: 'req-3'
+      requestId: 'req-3',
+      fetchImpl: hangingFetch(signals)
     });
     // Wait a tick for the adapter to start, then abort.
     await delay(10);
@@ -104,35 +113,23 @@ describe('inference dispatcher', () => {
     const result = await promise;
     expect(result.ok).toBe(false);
     expect(result.error.code).toBe('aborted');
-    expect(signalSeen).toBeInstanceOf(AbortSignal);
-    expect(signalSeen.aborted).toBe(true);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[0].aborted).toBe(true);
   });
 
   test('request ids are scoped per sender (main and ask windows)', async () => {
     const signals = [];
-    const inference = makeInference({
-      codexInference: {
-        run: async ({ signal }) => {
-          signals.push(signal);
-          return new Promise((resolve) => {
-            signal.addEventListener(
-              'abort',
-              () => resolve({ ok: false, error: { code: 'aborted' } }),
-              { once: true }
-            );
-          });
-        }
-      }
-    });
+    const inference = makeInference();
     const main = { id: 1 };
     const ask = { id: 2 };
     const start = (scope) =>
       inference.generate({
-        providerId: 'codex',
+        providerId: 'custom:ok',
         model: 'm',
         messages: [],
         requestId: 'same-id',
-        scope
+        scope,
+        fetchImpl: hangingFetch(signals)
       });
     const fromMain = start(main);
     const fromAsk = start(ask);

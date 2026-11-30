@@ -184,9 +184,27 @@ const fakeApp = {
   commandLine: { appendSwitch() {} }
 };
 
+/** Live timing: utilityProcess forks (none while the switch is off). */
+const forks = [];
+class FakeMessageChannelMain {
+  constructor() {
+    const port = () => ({ on() {}, start() {}, postMessage() {}, close() {} });
+    this.port1 = port();
+    this.port2 = port();
+  }
+}
+
 mock.module('electron', () => ({
   app: fakeApp,
   BrowserWindow: FakeBrowserWindow,
+  MessageChannelMain: FakeMessageChannelMain,
+  net: { fetch: async () => new Response('nope', { status: 404 }) },
+  utilityProcess: {
+    fork: (...args) => {
+      forks.push(args);
+      throw new Error('no engine in this test');
+    }
+  },
   Menu: {
     buildFromTemplate: (template) => ({ template, popup() {} }),
     setApplicationMenu: (menu) => {
@@ -290,9 +308,31 @@ const invoke = (channel, win, ...args) =>
   );
 
 describe('main.mjs pets wiring (electron mocked)', () => {
-  test('harness version 1.1.0 and privileged schemes registered before ready', () => {
-    expect(main.HARNESS_VERSION).toBe('1.1.0');
+  test('harness version 1.3.0 and privileged schemes registered before ready', () => {
+    expect(main.HARNESS_VERSION).toBe('1.3.0');
     expect(privileged.map((s) => s.scheme)).toEqual(['app', 'pet-asset']);
+  });
+
+  test('live timing: every liveTiming:* handler, trusted from the main window only, no engine while off', async () => {
+    const { LIVE_IPC } = await import('../live/contract.mjs');
+    for (const [key, channel] of Object.entries(LIVE_IPC)) {
+      if (!key.startsWith('EVENT_'))
+        expect(ipcHandlers.has(channel)).toBe(true);
+    }
+    const win = mainWindows()[0];
+    const status = await ipcHandlers.get(LIVE_IPC.STATUS)({
+      sender: win.webContents,
+      senderFrame: { url: `${APP_URL}/` }
+    });
+    expect(status.protocol).toBe(1);
+    expect(status.enabled).toBe(false);
+    expect(
+      await ipcHandlers.get(LIVE_IPC.STATUS)({
+        sender: { id: 'other' },
+        senderFrame: { url: `${APP_URL}/` }
+      })
+    ).toEqual({ ok: false, error: 'untrusted' });
+    expect(forks.length).toBe(0);
   });
 
   test('every pets:* handler and pet:* listener is registered next to the harness', () => {
@@ -331,10 +371,11 @@ describe('main.mjs pets wiring (electron mocked)', () => {
     expect(result.status.settings.onboardingShown).toBe(true);
   });
 
-  test('the app menu has Pets… and Quit', () => {
+  test('the app menu has Live timing…, Pets… and Quit', () => {
     const items = globalThis.__appMenu.template.find(
       (m) => m.label === 'TracingInsights'
     ).submenu;
+    expect(items.map((i) => i.label ?? i.role)).toContain('Live timing…');
     expect(items.map((i) => i.label ?? i.role)).toContain('Pets…');
     expect(items.some((i) => i.role === 'quit')).toBe(true);
   });

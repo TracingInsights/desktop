@@ -174,6 +174,44 @@ function parsePetDrivers(raw) {
  * @param {unknown} raw
  * @returns {Feed | null}
  */
+/** Free practice kinds of the feed's additive `practice` field (live timing only). */
+export const PRACTICE_KINDS = Object.freeze([
+  'practice-1',
+  'practice-2',
+  'practice-3'
+]);
+/** Nominal practice length (live-timing windows only; the scheduler extends on SessionStatus). */
+const PRACTICE_DURATION_MS = 60 * 60 * 1000;
+
+/**
+ * The feed's `practice` list (desktop live timing, LT-3): same row checks as
+ * `sessions`. The pets never read it — they keep `sessions` only.
+ * @param {unknown} raw
+ * @returns {{ key: string, kind: string, year: number, round: number, gp: string, startsAt: string }[]}
+ */
+function parsePractice(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const keys = new Set();
+  for (const s of raw) {
+    if (out.length >= MAX_SESSIONS) break;
+    if (!s || typeof s !== 'object') continue;
+    const { key, kind, year, round, gp, startsAt } = s;
+    if (typeof key !== 'string' || !key || key.length > 120 || keys.has(key))
+      continue;
+    if (!PRACTICE_KINDS.includes(kind)) continue;
+    if (!Number.isSafeInteger(year) || year < 1950 || year > 2200) continue;
+    if (!Number.isSafeInteger(round) || round < 1 || round > 99) continue;
+    if (typeof gp !== 'string' || !gp.trim() || gp.length > 120) continue;
+    if (typeof startsAt !== 'string' || !ISO_UTC_RE.test(startsAt)) continue;
+    if (!Number.isFinite(Date.parse(startsAt))) continue;
+    keys.add(key);
+    out.push({ key, kind, year, round, gp: gp.trim(), startsAt });
+  }
+  out.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
+  return out;
+}
+
 export function parseSchedule(raw) {
   if (
     !raw ||
@@ -217,7 +255,9 @@ export function parseSchedule(raw) {
     latestRace: parseLatestRace(raw.latestRace),
     seasonResults: parseSeasonResults(raw.seasonResults),
     drivers: parseDrivers(raw.drivers),
-    petDrivers: parsePetDrivers(raw.petDrivers)
+    petDrivers: parsePetDrivers(raw.petDrivers),
+    // additive (live timing): free practice, never shown to the pets
+    practice: parsePractice(raw.practice)
   };
 }
 
@@ -362,6 +402,23 @@ export function countdownText(sessions, nowMs) {
  * @param {{ sessions: readonly FeedSession[] } | null} feed
  * @param {number} nowMs
  */
+/**
+ * Live timing's session list (desktop/src/live): `upcomingSessions` plus the
+ * feed's free practice sessions, sorted by start. The pets never call this.
+ * @param {{ sessions: object[], practice?: object[] } | null} feed
+ * @param {number} nowMs
+ */
+export function upcomingLiveSessions(feed, nowMs) {
+  if (!feed) return [];
+  const cutoff = nowMs - KEEP_PAST_MS;
+  const practice = (Array.isArray(feed.practice) ? feed.practice : []).filter(
+    (s) => Date.parse(s.startsAt) + PRACTICE_DURATION_MS > cutoff
+  );
+  return [...upcomingSessions(feed, nowMs), ...practice].sort(
+    (a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt)
+  );
+}
+
 export function upcomingSessions(feed, nowMs) {
   if (!feed) return [];
   const cutoff = nowMs - KEEP_PAST_MS;
@@ -405,8 +462,12 @@ export function createSchedule({
       const file = JSON.parse(readFileSync(cachePath, 'utf8'));
       const schedule = parseSchedule(file?.schedule);
       if (schedule) {
+        // live timing: a cache written by a build before the `practice` field
+        // (parseSchedule now always writes it) drops its ETag, so the next
+        // fetch gets the full feed instead of a 304 that keeps FP1–3 out.
+        const hasPractice = Array.isArray(file.schedule?.practice);
         cache = {
-          etag: typeof file.etag === 'string' ? file.etag : null,
+          etag: typeof file.etag === 'string' && hasPractice ? file.etag : null,
           fetchedAt: Number.isFinite(file.fetchedAt) ? file.fetchedAt : 0,
           schedule
         };

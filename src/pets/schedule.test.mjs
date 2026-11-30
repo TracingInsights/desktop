@@ -12,7 +12,9 @@ import {
   nextPlanDelay,
   parseSchedule,
   SCHEDULE_CACHE_FILE,
-  sessionBubble
+  sessionBubble,
+  upcomingLiveSessions,
+  upcomingSessions
 } from './schedule.mjs';
 import { SCHEDULE_REFRESH_MS } from './contract.mjs';
 
@@ -215,6 +217,42 @@ describe('createSchedule', () => {
     offline.stop();
   });
 
+  test('a cache from a build before `practice` drops its ETag, so FP1–3 arrive on the next fetch', async () => {
+    // written by an older app: parsed feed without `practice`, with an ETag
+    writeFileSync(
+      join(root, SCHEDULE_CACHE_FILE),
+      JSON.stringify({
+        etag: '"s1"',
+        fetchedAt: 1,
+        schedule: { v: 1, sessions: doc.sessions }
+      })
+    );
+    const FP1 = {
+      key: 'fp1',
+      kind: 'practice-1',
+      year: 2026,
+      round: 22,
+      gp: 'Las Vegas Grand Prix',
+      startsAt: '2026-11-20T00:30:00Z'
+    };
+    respond = (_url, init) =>
+      init.headers['If-None-Match'] === '"s1"'
+        ? new Response(null, { status: 304 })
+        : new Response(JSON.stringify({ ...doc, practice: [FP1] }), {
+            headers: { etag: '"s2"' }
+          });
+    const schedule = make();
+    await schedule.start();
+    expect(calls[0].init.headers['If-None-Match']).toBeUndefined();
+    expect(schedule.feed().practice).toEqual([FP1]);
+    // a cache this build wrote keeps its ETag
+    const again = make();
+    await again.start();
+    expect(calls.at(-1).init.headers['If-None-Match']).toBe('"s2"');
+    schedule.stop();
+    again.stop();
+  });
+
   test('invalid cache file is ignored', async () => {
     writeFileSync(
       join(root, SCHEDULE_CACHE_FILE),
@@ -317,8 +355,53 @@ describe('parseSchedule — companion fields', () => {
       latestRace: null,
       seasonResults: {},
       drivers: [],
-      petDrivers: {}
+      petDrivers: {},
+      practice: []
     });
+  });
+
+  test('free practice stays out of `sessions` (pets) and reaches upcomingLiveSessions only', () => {
+    const FP1 = {
+      key: '2026_23_practice1_2026-12-04T09:30',
+      kind: 'practice-1',
+      year: 2026,
+      round: 23,
+      gp: 'Abu Dhabi Grand Prix',
+      startsAt: '2026-12-04T09:30:00Z'
+    };
+    const QUALI = {
+      key: '2026_23_qualifying_2026-12-05T14:00',
+      kind: 'qualifying',
+      year: 2026,
+      round: 23,
+      gp: 'Abu Dhabi Grand Prix',
+      startsAt: '2026-12-05T14:00:00Z'
+    };
+    const feed = parseSchedule({
+      v: 1,
+      sessions: [QUALI, { ...FP1, key: 'fp-in-sessions' }],
+      practice: [
+        FP1,
+        { ...FP1, key: 'bad', kind: 'qualifying' },
+        { ...FP1, key: 'x', startsAt: 'soon' }
+      ]
+    });
+    expect(feed.sessions.map((s) => s.kind)).toEqual(['qualifying']);
+    expect(feed.practice).toEqual([FP1]);
+    const now = Date.parse('2026-12-04T09:00:00Z');
+    expect(upcomingSessions(feed, now).map((s) => s.kind)).toEqual([
+      'qualifying'
+    ]);
+    expect(upcomingLiveSessions(feed, now).map((s) => s.kind)).toEqual([
+      'practice-1',
+      'qualifying'
+    ]);
+    // a practice session long over drops out like the others
+    expect(
+      upcomingLiveSessions(feed, Date.parse('2026-12-04T15:00:00Z')).map(
+        (s) => s.kind
+      )
+    ).toEqual(['qualifying']);
   });
 
   test('invalid companion fields are ignored, never the sessions', () => {

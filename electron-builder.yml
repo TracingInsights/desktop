@@ -70,6 +70,14 @@ extraResources:
       - 'LICENSE-*.txt'
       - 'THIRD-PARTY-NOTICES.md'
 asar: true
+# Live timing (docs/LIVE_TIMING_PLAN.md §4.1): src/**/* above already ships
+# src/live/** incl. engine/. The engine runs in a utilityProcess with an ESM
+# entry; it is also unpacked (with contract.mjs, its only non-builtin import)
+# and src/live/index.mjs forks the app.asar.unpacked copy, so the child never
+# depends on asar support. Smoke-test a packaged build on every OS.
+asarUnpack:
+  - src/live/engine/**
+  - src/live/contract.mjs
 npmRebuild: false
 # electron-updater reads this to find updates. The PUBLIC releases repo
 # (mirror of desktop/) builds and publishes installers + latest*.yml via its

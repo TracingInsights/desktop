@@ -2,8 +2,9 @@
  * Desktop pets — tray icon + menus (docs/DESKTOP_PETS_PLAN.md §4.4, §4.7).
  *
  * Tray menu: [Restart to update (vX) — once an update is downloaded] · Open
- * TracingInsights · Ask an F1 question… · Show/Hide pet · Choose pet… · Quiet ▸ ·
- * Launch at login ☐ · Quit. The pet's right-click menu shares the actions:
+ * TracingInsights · Ask an F1 question… · Live timing… · Show/Hide pet ·
+ * Choose pet… · Quiet ▸ · Launch at login ☐ · Quit. "Live timing…" opens the
+ * main window on `/` (docs/LIVE_TIMING_PLAN.md §4.6). The pet's right-click menu shares the actions:
  * Ask an F1 question… · Quiet until this session ends / Quiet for 1 hour ·
  * Size ▸ · Choose pet… · Hide pet · Open TracingInsights. Templates are pure (tested); Electron's
  * Tray / Menu / nativeImage are injected.
@@ -40,6 +41,7 @@ export const CHOOSE_PET_PATH = '/settings/pets';
  * @typedef {{
  *   openMain: () => void,
  *   openAsk?: () => void,
+ *   openLive?: () => void,
  *   togglePet: () => void,
  *   choosePet: () => void,
  *   quiet: (kind: 'session'|'1h'|'off') => void,
@@ -74,6 +76,9 @@ function quietItems(state, actions) {
 }
 
 export const ASK_LABEL = 'Ask an F1 question…';
+export const LIVE_LABEL = 'Live timing…';
+/** Where "Live timing…" leads: the dashboard, which holds the live strip. */
+export const LIVE_PATH = '/';
 
 /** "Ask an F1 question…" when the quick-ask window is wired. @param {MenuActions} actions */
 function askItem(actions) {
@@ -108,6 +113,13 @@ export function buildTrayMenuTemplate(state, actions) {
       offline: { do: 'open', path: '/' }
     },
     ...askItem(actions),
+    {
+      label: LIVE_LABEL,
+      // Until the runtime passes openLive, Open TracingInsights is the
+      // closest action (it does not navigate an open window to `/`).
+      click: () => (actions.openLive ?? actions.openMain)(),
+      offline: { do: 'open', path: LIVE_PATH }
+    },
     { type: 'separator' },
     {
       label: state.petEnabled ? 'Hide pet' : 'Show pet',

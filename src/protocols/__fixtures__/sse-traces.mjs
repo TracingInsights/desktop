@@ -1,10 +1,8 @@
 /**
  * Golden-trace fixtures — captured SSE byte streams + expected parsed deltas
- * for the three wire protocols, plus Codex/xAI device-auth token-endpoint
- * responses. Shared DATA (not code) consumed by both the desktop `bun test`
- * suite and the website's Vitest suite, so SSE parsing and OAuth refresh /
- * expiresAt logic are exercised against the same recordings
- * (docs/custom-providers-desktop.md §3).
+ * for the three wire protocols. Shared DATA (not code) consumed by both the
+ * desktop `bun test` suite and the website's Vitest suite, so SSE parsing is
+ * exercised against the same recordings (docs/custom-providers-desktop.md §3).
  */
 
 /** OpenAI chat-completions streaming trace (two deltas + usage + finish). */
@@ -53,32 +51,6 @@ export const anthropicSse = [
 export const anthropicExpected = {
   text: 'Hello F1',
   finishReason: 'stop'
-};
-
-/**
- * Recorded device-auth token-endpoint responses (success / 400 revoked /
- * slow_down). Shape matches what both the website TS and the `.mjs` auth
- * modules parse.
- */
-export const oauthTokenResponses = {
-  success: {
-    status: 200,
-    body: {
-      access_token: 'at-123',
-      refresh_token: 'rt-123',
-      id_token: 'header.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LTEyMyJ9.sig',
-      account_id: 'act-123',
-      expires_in: 900
-    }
-  },
-  revoked: {
-    status: 400,
-    body: { error: 'invalid_grant', error_description: 'refresh token revoked' }
-  },
-  slowDown: {
-    status: 429,
-    body: { error: 'slow_down', error_description: 'slow down' }
-  }
 };
 
 /**

@@ -22,11 +22,5 @@ export const responsesExpected: NormalizedChunk;
 export const anthropicSse: string;
 export const anthropicExpected: { text: string; finishReason: string };
 
-export const oauthTokenResponses: {
-  success: { status: number; body: Record<string, unknown> };
-  revoked: { status: number; body: Record<string, unknown> };
-  slowDown: { status: number; body: Record<string, unknown> };
-};
-
 export const planChunkDeltas: string[];
 export const planChunkExpectedText: string;

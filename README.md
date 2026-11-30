@@ -2,24 +2,18 @@
 
 A desktop app that loads the TracingInsights web app and acts as the
 **inference harness** for AI provider calls. It owns custom-provider
-credentials, the Codex / Grok (xAI) device-auth tokens, the HTTP protocol
-layer, and streaming — all in the Electron **main process** — so those calls
-run through the user's own machine instead of the TracingInsights server.
+credentials, the HTTP protocol layer, and streaming — all in the Electron
+**main process** — so those calls run through the user's own machine instead
+of the TracingInsights server.
 
 ## Why this exists
 
-Browsers cannot call `chatgpt.com`, `auth.x.ai`, or
-`cli-chat-proxy.grok.com` directly (no CORS headers), so in a regular browser
-those calls are relayed through the TracingInsights server (`/api/codex/*`,
-`/api/xai/*`). An Electron main process has no CORS restrictions and can also
-reach the user's own local or hosted OpenAI-compatible endpoints — so the app
-runs the protocol layer itself. Your ChatGPT and 𝕏 tokens stay on your
-machine; the TracingInsights server never sees them.
-
-It also lets desktop users bring **custom providers**: a local model (Ollama /
-LM Studio / vLLM / llama.cpp on `127.0.0.1`) or a hosted OpenAI-compatible
-endpoint (Fireworks, Together, DeepInfra, …), speaking one of three wire
-protocols (`openai-completions`, `openai-responses`, `anthropic-messages`).
+An Electron main process has no CORS restrictions, so it can reach the
+user's own local or hosted endpoints that a browser page often cannot, and
+the app runs the protocol layer itself. Desktop users bring **custom
+providers**: a local model (Ollama / LM Studio / vLLM / llama.cpp on
+`127.0.0.1`) or a hosted OpenAI-compatible endpoint (Fireworks, Together,
+DeepInfra, …), speaking one of three wire protocols (`openai-completions`, `openai-responses`, `anthropic-messages`).
 
 The tif1 fine-tuned model runs **in the window itself** over WebGPU
 (provider "In-browser (WebGPU)", `docs/browser-model.md`): its requests stay
@@ -35,24 +29,21 @@ WebGPU and Vulkan switches itself (`src/main.mjs`).
 │ BrowserWindow ── loads https://tracinginsights.com ──────┐            │
 │                                                          │            │
 │   window.tif1aiDesktop (preload, contextIsolation+sandbox)│            │
-│     ipcRenderer.invoke('providers:*' | 'codex:*' |        │            │
-│                       'xai:*' | 'inference:*')            │            │
+│     ipcRenderer.invoke('providers:*' | 'inference:*')     │            │
 │                                                          ▼            │
 │   Electron main process (src/main.mjs + modules)                      │
 │     ├─ Custom provider registry (JSON file, keys via safeStorage)     │
-│     ├─ Codex device-auth + credential store (safeStorage)             │
-│     ├─ xAI  device-auth + credential store (safeStorage)              │
 │     ├─ Protocol adapters: completions / responses / anthropic         │
-│     ├─ Codex + xAI inference adapters (native Node fetch — no CORS)   │
+│     │    (native Node fetch — no CORS)                                │
 │     └─ Streaming relay → webContents.send('inference:chunk', …)       │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
 - The **preload** (`src/preload.cjs`) exposes a narrow, typed
   `window.tif1aiDesktop` surface; there is no generic `invoke` passthrough.
-  The web app detects the shell (`isDesktopShell()`) and drives Codex / xAI /
-  custom providers over IPC; Google / OpenRouter / Copilot keep
-  the renderer → server-proxy path.
+  The web app detects the shell (`isDesktopShell()`) and drives custom
+  providers over IPC; Google / OpenRouter keep the renderer → server-proxy
+  path.
 - **Credentials** live in the main process, stored with Electron
   `safeStorage` (Keychain / Credential Manager / kwallet). Keys are
   **write-only** over IPC — the page only ever sees `hasKey` / `masked`
@@ -71,11 +62,11 @@ WebGPU and Vulkan switches itself (`src/main.mjs`).
 See `docs/custom-providers-desktop.md` §7.2 for the full contract.
 
 - `providers.list / add / update / remove / test / listModels`
-- `codex.status / startDeviceAuth / pollDeviceAuth / connect / disconnect / listModels`
-- `xai.startDeviceAuth / pollDeviceAuth / status / disconnect / listModels`
 - `inference.generate / stream / abort`
 - `onStreamChunk(cb)` / `onStreamEnd(cb)` → `{ requestId, delta }` /
   `{ requestId, text, usage?, finishReason?, error? }`
+- `pets.*` (harness 1.1.0) and `liveTiming.*` (harness 1.3.0, see
+  "Live timing" below)
 
 Fallible methods resolve a discriminated `{ ok: true, … } | { ok: false,
 error }` envelope rather than rejecting, because `ipcRenderer.invoke`
@@ -143,6 +134,63 @@ always-on-top window (`src/pets/`, bundled page `src/pet/`). As-built doc:
   tests.
 - Settings: `userData/pets-settings.json` (pets off until a pet is picked).
   Tests: `bun test src/pets/`.
+
+## Live timing
+
+Users sign in with their own F1 account; the app records F1's live-timing
+feed on their computer and the `/` dashboard draws its charts from it during
+a session (plan and owner decisions LT-1 … LT-16:
+`docs/LIVE_TIMING_PLAN.md`). Free for every desktop user; unofficial, not
+affiliated with Formula 1.
+
+- **One switch**, "Use my F1 account for live data"
+  (`userData/live-settings.json`, off by default). Off = the app never
+  contacts F1. On = it records every session in the background while it
+  runs (window or tray), driven by the same `/desktop/schedule.json` the pets
+  fetch (no second request), and keeps the last 3 sessions.
+- **Main process** (`src/live/`): `index.mjs` is the service (switch,
+  account, session windows, engine lifecycle, `LiveStatus`); `ipc.mjs` the
+  `liveTiming:*` handlers; `f1-auth.mjs` / `token-store.mjs` / `jwt.mjs` /
+  `signin-notify.mjs` the F1 account; `scheduler.mjs` / `kill-switch.mjs`
+  the session windows and the remote kill switch
+  (`/desktop/live-timing.json`). Contract with the page and the engine:
+  `src/live/contract.mjs` (mirror: `src/lib/live-timing/contract.ts`).
+- **Engine** (`src/live/engine/`): an Electron `utilityProcess`
+  (`serviceName: tif1ai-live`) that owns the socket to
+  `livetiming.formula1.com`, writes the session log and replays it to the
+  page. It talks to main over a `MessageChannelMain` port; it runs while the
+  switch is on (with it off, only briefly to list, delete or replay
+  recordings) and is restarted after a crash, at most 3 times in 10 min.
+- **Signed out → no connection** (LT-11). An expired token is renewed
+  silently 2 h before a session (hidden window on F1's page); if that fails
+  the strip shows "Sign in again" and one OS notification goes out per
+  session window.
+- **Preload**: `window.tif1aiDesktop.liveTiming` (`protocol: 1`, harness
+  1.3.0): `status`, `setEnabled`, `signIn`, `signOut`, `pasteToken`,
+  `attach`, `detach`, `recordings`, `deleteRecording`, `fetchArchive`,
+  `radioClip` (LT-20: team-radio clip bytes, fetched by main with the
+  token), `onBatch`, `onStatus`. Older app versions have no `liveTiming`, so the site
+  shows nothing there.
+- **Menu / tray**: "Live timing…" opens the main window on `/`.
+- **Dev / replay**: `TIF1AI_LIVETIMING_URL=http://127.0.0.1:5199/signalrcore`
+  points the engine at the mock server (`bun run live:replay` in the site
+  repo). With a loopback URL, switching on connects at once without an F1
+  account or a schedule window (the engine never sends a token to loopback);
+  any host other than `livetiming.formula1.com` or loopback is ignored.
+- **Dev / silent renewal**: `TIF1AI_LIVE_RENEW_NOW=1` runs one silent renewal
+  of the F1 token 10 s after start (signed in, switch on, kill switch off) and
+  logs `[live/f1-auth] silent renewal: ok|failed|skipped (…)`, never the
+  token. "failed" can just mean F1 had no newer token yet.
+- Tests: `bun test src/live/`.
+
+| Live timing    | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1 token       | Write-only over IPC (`pasteToken`; no method returns it, statuses and replies never carry it). Stored with `safeStorage` in `userData/f1-token.bin` (Linux without a keyring: a 0600 file + "stored unencrypted" warning). A second copy lives in the sign-in partition's cookie store (F1's `login-session` cookie, which is how sign-in and silent renewal read it): Chromium encrypts that store with the same OS keyring, with the same plaintext fallback on Linux without one. Sent only to the engine, which sends it only to `livetiming.formula1.com`. Never a password. |
+| Sign-in window | F1's own sign-in page in a modal window with its own partition `persist:f1-account` (never the app's cookies), `contextIsolation` + `sandbox`, no preload, navigation limited to `*.formula1.com`, every permission request (camera, microphone, notifications, location, clipboard, external protocols, devices) denied. Sign out deletes the token file and clears that partition (`clearStorageData()`: its cookies, so the token copy too).                                                                                                                                   |
+| Engine process | A `utilityProcess` with no window and no renderer; commands only from main over a private `MessageChannelMain` port. It interprets no topic beyond `SessionInfo` / `SessionStatus`; all conversion to chart data runs in the website's own code.                                                                                                                                                                                                                                                                                                                                  |
+| Logs on disk   | `userData/live/<sessionKey>/feed.ndjson(.gz)` + `meta.json`, last 3 sessions, 500 MB cap. Never uploaded, shared, exported or sent to TracingInsights; no file path crosses IPC (`recordings()` returns names, sizes and times only).                                                                                                                                                                                                                                                                                                                                             |
+| Page access    | Every `liveTiming:*` handler accepts only the app-origin document in the main window (`isTrustedAppSender`); session keys are checked against `^[A-Za-z0-9_-]{1,160}$`; a page's attachments end on navigation, a crashed renderer or a closed window.                                                                                                                                                                                                                                                                                                                            |
+| Team radio     | Team radio (LT-20): `liveTiming.radioClip(sessionKey, clipPath)`. Main reads the session path from the recording's `meta.json`, never from the page; the clip path must match a `TeamRadio/<file>.mp3` / `.m4a` / `.aac` name (`desktop/AGENTS.md`); the token goes only to `https://livetiming.formula1.com/static/…` (no redirects, 5 MB cap, 15 s timeout); the reply is exactly `{ ok, mime, bytes }` with an allow-listed `audio/*` type. Switch off or kill switch: no request.                                                                                             |
 
 ## Development
 
@@ -333,23 +381,20 @@ drifted (same contract as the stats manifest checks).
   `isDesktopShell`); `src/lib/ai/desktop-bridge.ts` keeps only the download
   links + shell detection.
 - Desktop branches in the run layer: `src/lib/ai/run/browser-adapter.ts`
-  (plan / repair / answer), `src/lib/ai/run/clients/codex-client.ts`,
-  `src/lib/ai/run/clients/xai-oauth-client.ts`.
-- Settings UI: `src/lib/components/provider-settings/CustomProvidersPanel.svelte`
-  - the desktop branches in `CodexAuthPanel.svelte` / `XaiAuthPanel.svelte`
-    (rendered by `ProviderSettings.svelte`); the dropdown merge is in
-    `ChatProviderBar.svelte`.
-- Static model catalogs: `desktop/src/model-catalogs.mjs` is the shared source used by
-  the harness and the site routes under
-  `src/routes/api/{codex,xai}/models/+server.ts`.
-- App icons: `assets/icon.png` (logo source) → generated `build/icon.*`.
+  (plan / repair / answer).
+- Settings UI: `src/lib/components/provider-settings/CustomProvidersPanel.svelte`;
+  the dropdown merge is in `ChatProviderBar.svelte`.
+- App icons: `assets/icon.png` (the site's TracingInsights logo) → generated
+  `build/icon.*`, the Linux icon set `build/icons/` and the packaged window
+  icon `src/app-icon.png` (`bun run icons`; the release workflow fails on
+  drift).
 
 ## Known limitations
 
 - **macOS auto-update requires a signed + notarized app.** Until Developer ID
   signing is configured, macOS users get new releases from the GitHub
   Releases page, not in-app updates.
-- Codex/xAI credentials are stored in `safeStorage`; on Linux without a
+- Custom-provider keys are stored in `safeStorage`; on Linux without a
   keyring they fall back to a mode-`0600` plaintext file (surfaced in the UI).
 - Custom providers are gated to the desktop shell; a regular browser never
   sees them. Remote custom endpoints must be `https`; plain-`http` LAN hosts

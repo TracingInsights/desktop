@@ -147,7 +147,7 @@ function fakeElectron(log, windows = []) {
   };
 }
 
-function setup({ stubEnv = {}, installArmed } = {}) {
+function setup({ stubEnv = {}, installArmed, keepElectron } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pets-runtime-native-'));
   dirs.push(dir);
   const log = [];
@@ -192,6 +192,7 @@ function setup({ stubEnv = {}, installArmed } = {}) {
     tmpDir: dir,
     beforeHandoffQuit: () => log.push(['beforeHandoffQuit']),
     installArmed,
+    keepElectron,
     spawnNative: (bin, args, options) => {
       const child = nodeSpawn(process.execPath, [bin, ...args], options);
       if (child.pid) pids.push(child.pid);
@@ -355,6 +356,20 @@ describe.skipIf(process.platform === 'win32')(
       store.close();
       await until(() => log.some(([k]) => k === 'app.quit'));
       expect(stub().some((l) => l.kind === 'handoff')).toBe(true);
+    });
+
+    test('live timing switched on: closing the main window keeps Electron in the tray, no hand-off', async () => {
+      let liveOn = true;
+      const { runtime, stub, log, closeMain } = setup({
+        keepElectron: () => liveOn
+      });
+      runtime.start({ hidden: false });
+      await until(() => runtime.rendererKind() === 'native');
+      closeMain();
+      await wait(150);
+      expect(stub().some((l) => l.kind === 'handoff')).toBe(false);
+      expect(log.some(([k]) => k === 'app.quit')).toBe(false);
+      liveOn = false;
     });
 
     test('a close during an armed update install waits, then the download installs', async () => {

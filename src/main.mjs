@@ -3,9 +3,8 @@
  *
  * The main window loads the production web app (https://tracinginsights.com).
  * The Electron main process is the inference harness: it owns custom-provider
- * credentials (safeStorage), the Codex/xAI device-auth + credential stores,
- * the protocol adapters (anthropic-messages / openai-completions /
- * openai-responses), and streaming. The website keeps product orchestration
+ * credentials (safeStorage), the protocol adapters (anthropic-messages /
+ * openai-completions / openai-responses), and streaming. The website keeps product orchestration
  * (prompts, SQL planning, DuckDB, resilience) and drives inference through the
  * typed `window.tif1aiDesktop` surface (preload.cjs).
  *
@@ -28,6 +27,7 @@
 import {
   app,
   BrowserWindow,
+  MessageChannelMain,
   Menu,
   Notification,
   Tray,
@@ -35,13 +35,15 @@ import {
   dialog,
   ipcMain,
   nativeImage,
+  net,
   powerMonitor,
   protocol,
   safeStorage,
   screen,
   session,
   shell,
-  systemPreferences
+  systemPreferences,
+  utilityProcess
 } from 'electron';
 import * as nodeFs from 'node:fs';
 import { existsSync } from 'node:fs';
@@ -50,11 +52,6 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { appOriginsFor, isAppOrigin } from './app-origin.mjs';
 import { createProviderRegistry } from './provider-registry.mjs';
-import { createCredentialStore } from './credential-store.mjs';
-import { createCodexAuth } from './codex-auth.mjs';
-import { createXaiAuth } from './xai-auth.mjs';
-import { createCodexInference } from './codex-inference.mjs';
-import { createXaiInference } from './xai-inference.mjs';
 import { createInference } from './inference.mjs';
 import {
   abortOnNavigation,
@@ -80,6 +77,9 @@ import {
 } from './pets/native-protocol.mjs';
 import { isAskPath } from './pets/ask-window.mjs';
 import { createNotifier } from './pets/notify.mjs';
+import { createSchedule, upcomingLiveSessions } from './pets/schedule.mjs';
+import { createCachedSessions, createLiveService } from './live/index.mjs';
+import { createLiveIpc } from './live/ipc.mjs';
 import { attachZoomKeys } from './zoom-keys.mjs';
 import { selfUpdateSupport } from './update-support.mjs';
 import updaterPkg from 'electron-updater';
@@ -89,7 +89,7 @@ const { autoUpdater } = updaterPkg;
 // preload.cjs (sandboxed preloads cannot read local files). Bump both when the
 // harness surface changes. The web app keys the legacy-credential migration
 // decision (docs/custom-providers-desktop.md §8/OQ1) off this value.
-export const HARNESS_VERSION = '1.1.0';
+export const HARNESS_VERSION = '1.3.0';
 
 // Delay the first update check so it never competes with app startup.
 const UPDATE_CHECK_STARTUP_DELAY_MS = 10_000;
@@ -121,6 +121,10 @@ if (process.platform === 'linux' && !process.env.TIF1AI_NO_WEBGPU_FLAGS) {
 let mainWindow = null;
 /** Desktop pets runtime (built after `ready`). */
 let pets = null;
+/** Live timing service + its IPC (docs/LIVE_TIMING_PLAN.md), built after `ready`. */
+let live = null;
+/** The schedule for live timing when the pets runtime (which fetches it) failed. */
+let liveSchedule = null;
 
 // ---------------------------------------------------------------------------
 // Harness wiring
@@ -129,8 +133,7 @@ let pets = null;
 let harness = null;
 
 /**
- * Build the harness (registry, credential stores, auth + inference adapters,
- * IPC). Constructed once `app` is ready (safeStorage is unusable before then).
+ * Build the harness (provider registry, inference dispatcher, IPC). Constructed once `app` is ready (safeStorage is unusable before then).
  */
 function buildHarness() {
   const userDataDir = app.getPath('userData');
@@ -156,25 +159,8 @@ function buildHarness() {
         .catch(() => false)
   });
 
-  const credentialStore = createCredentialStore({ userDataDir, safeStorage });
-  const codexAuth = createCodexAuth({ credentialStore });
-  const xaiAuth = createXaiAuth({ credentialStore });
-
-  const codexInference = createCodexInference({
-    codexAuth,
-    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-    firstTokenTimeoutMs: MODEL_LOAD_GRACE_MS
-  });
-  const xaiInference = createXaiInference({
-    xaiAuth,
-    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-    firstTokenTimeoutMs: MODEL_LOAD_GRACE_MS
-  });
-
   const inference = createInference({
     registry,
-    codexInference,
-    xaiInference,
     idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
     firstTokenTimeoutMs: MODEL_LOAD_GRACE_MS
   });
@@ -188,14 +174,12 @@ function buildHarness() {
         appOrigin: APP_ORIGINS
       }),
     registry,
-    codex: codexAuth,
-    xai: xaiAuth,
     inference,
     listModels
   });
   ipc.register();
 
-  return { registry, codexAuth, xaiAuth, inference, ipc };
+  return { registry, inference, ipc };
 }
 
 /**
@@ -553,6 +537,7 @@ function buildMenu() {
       label: 'TracingInsights',
       submenu: [
         { label: 'Open TracingInsights', click: () => focusMainWindow() },
+        { label: 'Live timing…', click: () => focusMainWindow('/') },
         { label: 'Pets…', click: () => focusMainWindow('/settings/pets') },
         { type: 'separator' },
         {
@@ -648,6 +633,7 @@ function promoteRefreshRun() {
   if (!refreshRun) return;
   refreshRun = false;
   pets?.promote();
+  live ??= buildLive();
   buildMenu();
   setupAutoUpdater();
 }
@@ -719,10 +705,19 @@ if (!gotLock) {
     } catch (error) {
       console.error('[pets] could not start:', error);
     }
+    // Live timing runs with or without a window (it records from the tray).
+    live ??= buildLive();
     setupAutoUpdater();
   });
 
   app.on('before-quit', (event) => pets?.beforeQuit(event));
+
+  // Live timing: DISCONNECT the engine and stop it (the recorder flushes
+  // what it can; a session left open is gzipped at the next engine start).
+  app.on('will-quit', () => {
+    void live?.service.stop();
+    liveSchedule?.stop();
+  });
 
   app.on('window-all-closed', onAllWindowsClosed);
 }
@@ -742,6 +737,69 @@ function onAllWindowsClosed() {
     ? pets.shouldQuitOnAllClosed()
     : process.platform !== 'darwin';
   if (quit) app.quit();
+}
+
+/**
+ * Live timing (docs/LIVE_TIMING_PLAN.md §4): the service and the
+ * `liveTiming:*` IPC, trusted from the main window only. The scheduler reads
+ * the schedule the pets runtime already fetches (no second request); without
+ * a pets runtime this starts its own copy of the same fetch. Null if it
+ * failed — the app itself must still open.
+ */
+function buildLive() {
+  try {
+    const userDataDir = app.getPath('userData');
+    let getSessions;
+    if (pets) {
+      getSessions = createCachedSessions({ userDataDir, fs: nodeFs });
+    } else {
+      liveSchedule = createSchedule({
+        fetch: globalThis.fetch,
+        userDataDir,
+        appUrl: APP_URL
+      });
+      liveSchedule
+        .start()
+        .catch((error) => console.warn('[live] schedule:', error));
+      // + free practice (live timing only)
+      getSessions = () => upcomingLiveSessions(liveSchedule.feed(), Date.now());
+    }
+    const service = createLiveService({
+      app,
+      utilityProcess,
+      MessageChannelMain,
+      BrowserWindow,
+      session,
+      net,
+      safeStorage,
+      Notification,
+      powerMonitor,
+      getMainWindow: () =>
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+      focusMain: (path) => focusMainWindow(path),
+      appOrigin: APP_ORIGINS,
+      getSessions,
+      // The app-wide notifications switch (pets settings) applies here too.
+      getNotificationSettings: () => readSettingsSync(userDataDir),
+      log: console
+    });
+    const ipc = createLiveIpc({
+      ipcMain,
+      isTrustedSender: (event) =>
+        isTrustedAppSender(event, { mainWindow, appOrigin: APP_ORIGINS }),
+      service,
+      getStatusTarget: () =>
+        mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null
+    });
+    ipc.register();
+    void service
+      .start()
+      .catch((error) => console.error('[live] could not start:', error));
+    return { service, ipc };
+  } catch (error) {
+    console.error('[live] disabled:', error);
+    return null;
+  }
 }
 
 /** The pets runtime, or null if it failed (the app itself must still open). */
@@ -801,7 +859,10 @@ function buildPets() {
         autoUpdater.autoInstallOnAppQuit = false;
       },
       // A window closing meanwhile must not hand off or quit (drops it).
-      installArmed: () => installWhenDownloaded
+      installArmed: () => installWhenDownloaded,
+      // Live timing (LT-3): while its switch is on, Electron stays in the
+      // tray to record instead of handing the pet over and quitting.
+      keepElectron: () => live?.service.keepsAppAlive?.() === true
     });
   } catch (error) {
     console.error('[pets] disabled:', error);

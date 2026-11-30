@@ -1,10 +1,8 @@
 /**
  * OpenAI Responses protocol adapter (`/v1/responses`).
  *
- * Speaks the Responses API shape used by ChatGPT Codex and Grok/xAI (both are
- * Responses API upstreams) and by hosted OpenAI-compatible Responses
- * endpoints. `codex-inference.mjs` and `xai-inference.mjs` reuse this module
- * rather than carrying their own SSE parser.
+ * Speaks the Responses API shape used by custom providers that point at a
+ * hosted or local OpenAI-compatible Responses endpoint.
  *
  * Structured output: `text: { format: { type: 'json_schema', name, strict,
  * schema } }` with a strip-and-retry ladder (json_schema → json_object → no
@@ -240,11 +238,9 @@ async function callOnce({
 
 /**
  * Run a Responses request against an already-resolved `input` array with the
- * structured-output + reasoning strip-and-retry ladder. Exported separately
- * so the Codex/xAI inference adapters can reuse the SSE parser with their own
- * provider-specific `input` shape and headers.
+ * structured-output + reasoning strip-and-retry ladder.
  */
-export async function runResponses({
+async function runResponses({
   url,
   headers = {},
   model,
@@ -258,8 +254,7 @@ export async function runResponses({
   signal,
   fetchImpl = globalThis.fetch,
   idleTimeoutMs,
-  firstTokenTimeoutMs,
-  bodyExtra = {}
+  firstTokenTimeoutMs
 }) {
   const formatLevels = jsonSchema
     ? [
@@ -293,8 +288,7 @@ export async function runResponses({
         ...(format ? { text: { format } } : {}),
         ...(includeReasoning ? { reasoning: { effort } } : {}),
         // Optional on Responses: omitted, the model's own maximum applies.
-        ...(maxOutputTokens ? { max_output_tokens: maxOutputTokens } : {}),
-        ...bodyExtra
+        ...(maxOutputTokens ? { max_output_tokens: maxOutputTokens } : {})
       };
       try {
         const result = await callOnce({

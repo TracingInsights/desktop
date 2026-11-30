@@ -377,6 +377,8 @@ export function createPetsRuntime(options) {
 
   const menuActions = {
     openMain: () => lifecycle.openMain(),
+    // live timing: the tray's "Live timing…" opens (or navigates to) the dashboard
+    openLive: () => lifecycle.openMain('/'),
     openAsk: () => {
       askWindow.open();
     },
@@ -650,6 +652,8 @@ export function createPetsRuntime(options) {
    */
   async function handOffAndQuit() {
     if (!nativePet || renderer.kind() !== 'native') return false;
+    // live timing: Electron keeps recording in the tray while the switch is on
+    if (options.keepElectron?.()) return false;
     if (handingOff || handedOff) return false;
     handingOff = true;
     const path = writeTimeline();
@@ -692,6 +696,11 @@ export function createPetsRuntime(options) {
     if (!started || lifecycle.isQuitting() || !noAppWindows()) return;
     if (holdClose('app')) return;
     if (!settings.get().closeToTray) return;
+    // live timing (LT-3): the switch is on — stay in the tray, no hand-off
+    if (options.keepElectron?.()) {
+      tray.ensure();
+      return;
+    }
     const kind = renderer.kind();
     if (kind === 'native') void handOffAndQuit();
     else if (kind === 'pending') handOffWhenNative = true;

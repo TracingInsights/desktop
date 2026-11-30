@@ -150,8 +150,6 @@ describe('createHarnessIpc abortSender', () => {
       ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
       isTrustedSender: () => true,
       registry: {},
-      codex: {},
-      xai: {},
       inference,
       listModels: async () => []
     });
@@ -160,7 +158,7 @@ describe('createHarnessIpc abortSender', () => {
     const stream = (s, requestId) =>
       handlers.get('inference:stream')(
         { sender: s, senderFrame: { url: appOrigin } },
-        { requestId, providerId: 'codex' }
+        { requestId, providerId: 'custom:local' }
       );
     return { ipc, aborted, ends, sender, stream };
   }

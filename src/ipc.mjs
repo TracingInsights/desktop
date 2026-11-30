@@ -1,7 +1,7 @@
 /**
  * IPC surface for the harness (§7.2).
  *
- * Registers `providers:*`, `codex:*`, `xai:*`, and `inference:*` handlers and
+ * Registers `providers:*` and `inference:*` handlers and
  * validates that every sender is the app-origin document in the main window
  * (or another trusted app window — the pets quick-ask window).
  * No generic invoke passthrough; every fallible method resolves a
@@ -9,7 +9,6 @@
  * rejecting (ipcRenderer.invoke rejections drop custom fields).
  */
 import { isAppOrigin } from './app-origin.mjs';
-import { STATIC_CODEX_MODELS, STATIC_XAI_MODELS } from './model-catalogs.mjs';
 
 /**
  * Sender validation — the same trust check as today's
@@ -40,15 +39,7 @@ export function isTrustedAppSender(event, context) {
 }
 
 export function createHarnessIpc(deps) {
-  const {
-    ipcMain,
-    isTrustedSender,
-    registry,
-    codex,
-    xai,
-    inference,
-    listModels
-  } = deps;
+  const { ipcMain, isTrustedSender, registry, inference, listModels } = deps;
 
   function assertTrusted(event) {
     if (!isTrustedSender(event)) {
@@ -120,24 +111,6 @@ export function createHarnessIpc(deps) {
       register('providers:keysStoredUnencrypted', () =>
         registry.keysStoredUnencrypted()
       );
-
-      // -- codex.* --
-      register('codex:status', () => codex.status());
-      register('codex:startDeviceAuth', () => codex.startDeviceAuth());
-      register('codex:pollDeviceAuth', () => codex.pollDeviceAuth());
-      register('codex:connect', (_event, credential) =>
-        codex.connect(credential)
-      );
-      register('codex:disconnect', () => codex.disconnect());
-      register('codex:listModels', () => STATIC_CODEX_MODELS);
-
-      // -- xai.* --
-      register('xai:startDeviceAuth', () => xai.startDeviceAuth());
-      register('xai:pollDeviceAuth', () => xai.pollDeviceAuth());
-      register('xai:status', () => xai.status());
-      register('xai:connect', (_event, credential) => xai.connect(credential));
-      register('xai:disconnect', () => xai.disconnect());
-      register('xai:listModels', () => STATIC_XAI_MODELS);
 
       // -- inference.* --
       register('inference:generate', async (event, input) => {

@@ -39,6 +39,7 @@ describe('tray menu', () => {
     const { actions } = actionsLog();
     expect(labels(buildTrayMenuTemplate(state(), actions))).toEqual([
       'Open TracingInsights',
+      'Live timing…',
       '—',
       'Hide pet',
       'Choose pet…',
@@ -151,9 +152,10 @@ describe('Ask an F1 question…', () => {
     const { log, actions } = actionsLog();
     const withAsk = { ...actions, openAsk: () => log.push(['openAsk']) };
     const tray = buildTrayMenuTemplate(state(), withAsk);
-    expect(labels(tray).slice(0, 3)).toEqual([
+    expect(labels(tray).slice(0, 4)).toEqual([
       'Open TracingInsights',
       'Ask an F1 question…',
+      'Live timing…',
       '—'
     ]);
     expect(labels(tray)).toContain('Quit TracingInsights');
@@ -183,6 +185,18 @@ describe('Ask an F1 question…', () => {
     expect(labels(buildPetMenuTemplate(state(), actions))[0]).toBe(
       'Quiet until this session ends'
     );
+  });
+});
+
+describe('Live timing…', () => {
+  test('opens the live dashboard, offline too; falls back to openMain', () => {
+    const { log, actions } = actionsLog();
+    const withLive = { ...actions, openLive: () => log.push(['openLive']) };
+    const item = find(buildTrayMenuTemplate(state(), withLive), 'Live timing…');
+    expect(item.offline).toEqual({ do: 'open', path: '/' });
+    item.click();
+    find(buildTrayMenuTemplate(state(), actions), 'Live timing…').click();
+    expect(log).toEqual([['openLive'], ['openMain']]);
   });
 });
 

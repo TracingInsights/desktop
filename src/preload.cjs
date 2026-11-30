@@ -6,7 +6,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // Keep in sync with HARNESS_VERSION in desktop/src/main.mjs — sandboxed
 // preloads cannot read local files, so this string is duplicated here.
-const HARNESS_VERSION = '1.1.0';
+const HARNESS_VERSION = '1.3.0';
 
 function subscribe(channel, callback) {
   const listener = (_event, payload) => callback(payload);
@@ -27,24 +27,6 @@ contextBridge.exposeInMainWorld('tif1aiDesktop', {
     listModels: (input) => ipcRenderer.invoke('providers:listModels', input),
     keysStoredUnencrypted: () =>
       ipcRenderer.invoke('providers:keysStoredUnencrypted')
-  },
-
-  codex: {
-    status: () => ipcRenderer.invoke('codex:status'),
-    startDeviceAuth: () => ipcRenderer.invoke('codex:startDeviceAuth'),
-    pollDeviceAuth: () => ipcRenderer.invoke('codex:pollDeviceAuth'),
-    connect: (credential) => ipcRenderer.invoke('codex:connect', credential),
-    disconnect: () => ipcRenderer.invoke('codex:disconnect'),
-    listModels: () => ipcRenderer.invoke('codex:listModels')
-  },
-
-  xai: {
-    startDeviceAuth: () => ipcRenderer.invoke('xai:startDeviceAuth'),
-    pollDeviceAuth: () => ipcRenderer.invoke('xai:pollDeviceAuth'),
-    status: () => ipcRenderer.invoke('xai:status'),
-    connect: (credential) => ipcRenderer.invoke('xai:connect', credential),
-    disconnect: () => ipcRenderer.invoke('xai:disconnect'),
-    listModels: () => ipcRenderer.invoke('xai:listModels')
   },
 
   inference: {
@@ -77,6 +59,31 @@ contextBridge.exposeInMainWorld('tif1aiDesktop', {
     onboardingDone: () => ipcRenderer.invoke('pets:onboardingDone'),
     openAsk: () => ipcRenderer.invoke('pets:openAsk'),
     onChange: (callback) => subscribe('pets:changed', () => callback())
+  },
+
+  // Live timing (harness 1.3.0; docs/LIVE_TIMING_PLAN.md §4.3–4.4). Shape =
+  // DesktopLiveTiming in src/lib/live-timing/contract.ts; channel names =
+  // LIVE_IPC in live/contract.mjs (duplicated: sandboxed preloads cannot
+  // import). The F1 token is write-only: no method returns it.
+  liveTiming: {
+    protocol: 1,
+    status: () => ipcRenderer.invoke('liveTiming:status'),
+    setEnabled: (on) => ipcRenderer.invoke('liveTiming:setEnabled', on),
+    signIn: () => ipcRenderer.invoke('liveTiming:signIn'),
+    signOut: () => ipcRenderer.invoke('liveTiming:signOut'),
+    pasteToken: (value) => ipcRenderer.invoke('liveTiming:pasteToken', value),
+    attach: (input) => ipcRenderer.invoke('liveTiming:attach', input ?? {}),
+    detach: (attachId) => ipcRenderer.invoke('liveTiming:detach', attachId),
+    recordings: () => ipcRenderer.invoke('liveTiming:recordings'),
+    deleteRecording: (sessionKey) =>
+      ipcRenderer.invoke('liveTiming:deleteRecording', sessionKey),
+    fetchArchive: (sessionKey) =>
+      ipcRenderer.invoke('liveTiming:fetchArchive', sessionKey),
+    // LT-20: `{ ok, mime, bytes: ArrayBuffer }` of one team-radio clip
+    radioClip: (sessionKey, clipPath) =>
+      ipcRenderer.invoke('liveTiming:radioClip', sessionKey, clipPath),
+    onBatch: (callback) => subscribe('liveTiming:batch', callback),
+    onStatus: (callback) => subscribe('liveTiming:statusChanged', callback)
   },
 
   // Streaming events: { requestId, delta } chunks and
