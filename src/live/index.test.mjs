@@ -8,12 +8,15 @@ import {
   buildLiveStatus,
   createCachedSessions,
   createLiveService,
+  DAILY_REFRESH_FIRST_DELAY_MS,
+  DAILY_REFRESH_INTERVAL_MS,
   DEV_RENEW_NOW_DELAY_MS,
   engineEntry,
   ENGINE_REQUEST_TIMEOUT_MS,
   ENGINE_RESTART_MAX,
   ENGINE_STOP_GRACE_MS,
   resolveLiveTimingUrl,
+  sanitizeReplayStatus, // RPE
   TOKEN_ANSWER_BUDGET_MS
 } from './index.mjs';
 
@@ -149,6 +152,8 @@ function fakeModules(options = {}) {
     renewToken: options.renewToken ?? null,
     signInResult: options.signInResult ?? { ok: true },
     signInToken: options.signInToken ?? null,
+    httpResult: options.httpResult ?? null,
+    httpToken: options.httpToken ?? null,
     killSwitch: options.killSwitch ?? { enabled: true, minProtocol: 1 },
     calls: [],
     notices: [],
@@ -187,6 +192,17 @@ function fakeModules(options = {}) {
             state.token = state.renewToken;
           return state.renewResult;
         },
+        // the daily HTTP refresh, only when a test sets `httpResult`
+        ...(options.httpResult
+          ? {
+              refreshOverHttp: async () => {
+                state.calls.push('http');
+                const r = state.httpResult;
+                if (r.ok && state.httpToken) state.token = state.httpToken;
+                return r;
+              }
+            }
+          : {}),
         signOut: async () => {
           state.calls.push('signOut');
           state.token = null;
@@ -377,6 +393,112 @@ describe('live service — TIF1AI_LIVE_RENEW_NOW dev trigger (X3)', () => {
     await ctx.service.stop();
     await ctx.clock.advance(DEV_RENEW_NOW_DELAY_MS);
     expect(ctx.state.calls).not.toContain('renew');
+  });
+});
+
+describe('live service — daily HTTP token refresh', () => {
+  /** @param {object} options */
+  async function run(options) {
+    const lines = [];
+    const log = {
+      warn: (...a) => lines.push(a.join(' ')),
+      info: (...a) => lines.push(a.join(' '))
+    };
+    const ctx = await setup({ log, ...options });
+    await ctx.clock.advance(DAILY_REFRESH_FIRST_DELAY_MS);
+    await flush();
+    const httpCalls = () => ctx.state.calls.filter((c) => c === 'http').length;
+    const dailyLines = () => lines.filter((l) => l.includes('daily token'));
+    return { ...ctx, lines, httpCalls, dailyLines };
+  }
+
+  test('signed in, switch on: 30 s after start, then every 6 h; a new token is taken up', async () => {
+    const { service, clock, state, httpCalls, dailyLines, lines } = await run({
+      token: VALID,
+      httpResult: { ok: true },
+      httpToken: RENEWED
+    });
+    expect(httpCalls()).toBe(1);
+    expect(dailyLines()).toEqual(['[live/f1-auth] daily token refresh: ok']);
+    expect(service.status().account).toMatchObject({
+      state: 'signed-in',
+      expiresAt: Number(RENEWED.split('.')[1]) * 1000
+    });
+    expect(lines.join('\n')).not.toContain('eyJ');
+    // HTTP only: never the window renewal
+    expect(state.calls).not.toContain('renew');
+    await clock.advance(DAILY_REFRESH_INTERVAL_MS - 1);
+    await flush();
+    expect(httpCalls()).toBe(1);
+    await clock.advance(1);
+    await flush();
+    expect(httpCalls()).toBe(2);
+  });
+
+  test('a window left unconnected by an expired token connects once the daily refresh lands', async () => {
+    const { service, host, state, windowStart, clock } = await setup({
+      token: EXPIRED,
+      httpResult: { ok: true },
+      httpToken: RENEWED
+    });
+    await windowStart();
+    expect(host.engines.length).toBe(0);
+    expect(service.status().account.state).toBe('needs-sign-in');
+    await clock.advance(DAILY_REFRESH_FIRST_DELAY_MS);
+    await flush();
+    expect(state.calls).toEqual(['renew', 'http']);
+    expect(service.status().account.state).toBe('signed-in');
+    expect(host.engines[0].sent[0]).toMatchObject({
+      type: ENGINE_MSG.CONNECT,
+      token: RENEWED
+    });
+  });
+
+  test('a failure is only logged: account stays signed in, no notification', async () => {
+    const { service, state, dailyLines } = await run({
+      token: VALID,
+      httpResult: { ok: false, error: 'refresh-rejected' }
+    });
+    expect(state.calls).toEqual(['http']);
+    expect(dailyLines()).toEqual([
+      '[live/f1-auth] daily token refresh: failed (refresh-rejected)'
+    ]);
+    expect(service.status().account.state).toBe('signed-in');
+    expect(state.notices).toEqual([]);
+  });
+
+  test('not due: nothing logged', async () => {
+    const { httpCalls, dailyLines } = await run({
+      token: VALID,
+      httpResult: { ok: false, error: 'not-due' }
+    });
+    expect(httpCalls()).toBe(1);
+    expect(dailyLines()).toEqual([]);
+  });
+
+  test('switched off, signed out or killed: never contacts F1', async () => {
+    const off = await run({
+      token: VALID,
+      enabled: false,
+      httpResult: { ok: true }
+    });
+    expect(off.httpCalls()).toBe(0);
+    const signedOut = await run({ token: null, httpResult: { ok: true } });
+    expect(signedOut.httpCalls()).toBe(0);
+    const killed = await run({
+      token: VALID,
+      httpResult: { ok: true },
+      killSwitch: { enabled: false, minProtocol: 1 }
+    });
+    expect(killed.httpCalls()).toBe(0);
+  });
+
+  test('stop() cancels the check', async () => {
+    const ctx = await setup({ token: VALID, httpResult: { ok: true } });
+    await ctx.service.stop();
+    await ctx.clock.advance(DAILY_REFRESH_FIRST_DELAY_MS);
+    await flush();
+    expect(ctx.state.calls).not.toContain('http');
   });
 });
 
@@ -1112,5 +1234,373 @@ describe('helpers', () => {
     expect(reads).toBe(2);
     rmSync(path);
     expect(sessions()).toEqual([]);
+  });
+});
+
+describe('live service — session-start notifications (NTF)', () => {
+  class FakeNotification {
+    static created = [];
+    static isSupported() {
+      return true;
+    }
+    constructor(options) {
+      this.options = options;
+      this.handlers = {};
+      FakeNotification.created.push(this);
+    }
+    on(event, fn) {
+      this.handlers[event] = fn;
+    }
+    show() {}
+  }
+
+  /** Live switch OFF, signed out: notifications need only the schedule. */
+  async function notifySetup({
+    notify = { enabled: true },
+    killSwitch,
+    appNotifications
+  } = {}) {
+    FakeNotification.created = [];
+    const userDataDir = tempDir();
+    writeFileSync(
+      join(userDataDir, 'live-settings.json'),
+      JSON.stringify({ enabled: false, notify })
+    );
+    const clock = fakeClock();
+    const host = fakeEngineHost();
+    const { modules, state } = fakeModules(killSwitch ? { killSwitch } : {});
+    const focused = [];
+    const service = createLiveService({
+      app: { getPath: () => userDataDir },
+      utilityProcess: host.utilityProcess,
+      MessageChannelMain: host.MessageChannelMain,
+      BrowserWindow: {},
+      session: {},
+      net: {},
+      safeStorage: {},
+      Notification: FakeNotification,
+      powerMonitor: { on() {} },
+      getMainWindow: () => null,
+      focusMain: (path) => focused.push(path),
+      appOrigin: 'https://tracinginsights.com',
+      getSessions: () => [RACE],
+      getNotificationSettings:
+        appNotifications === undefined
+          ? undefined
+          : () => ({ notifications: appNotifications }),
+      log: { warn() {}, info() {} },
+      env: {},
+      platform: 'linux',
+      chromeVersion: '144.0.7000.1',
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetchImpl: async () => new Response('{}'),
+      modules
+    });
+    await service.start();
+    await flush();
+    return { service, state, clock, focused, host };
+  }
+
+  const TO_START = Date.parse(RACE.startsAt) - T0;
+
+  test('switch off, signed out: one notice at the start; a click opens /', async () => {
+    const { service, clock, focused, host, state } = await notifySetup();
+    expect(state.scheduler).toBe(null); // the live scheduler never ran
+    await clock.advance(TO_START - 60_000);
+    expect(FakeNotification.created.length).toBe(0);
+    await clock.advance(60_000);
+    await flush();
+    expect(FakeNotification.created.map((n) => n.options.body)).toEqual([
+      'Abu Dhabi Grand Prix · Race is starting'
+    ]);
+    FakeNotification.created[0].handlers.click();
+    expect(focused).toEqual(['/']);
+    // no engine: nothing contacted F1
+    expect(host.engines.length).toBe(0);
+    await service.stop();
+  });
+
+  test('kill switch off → no notice', async () => {
+    const { service, clock } = await notifySetup({
+      killSwitch: { enabled: false, minProtocol: 1 }
+    });
+    await clock.advance(TO_START);
+    await flush();
+    expect(FakeNotification.created.length).toBe(0);
+    await service.stop();
+  });
+
+  test('race switched off, or the app-wide notifications off → no notice', async () => {
+    const raceOff = await notifySetup({
+      notify: { enabled: true, race: false }
+    });
+    await raceOff.clock.advance(TO_START);
+    await flush();
+    expect(FakeNotification.created.length).toBe(0);
+    await raceOff.service.stop();
+
+    const appOff = await notifySetup({ appNotifications: false });
+    expect((await appOff.service.getNotifySettings()).appNotifications).toBe(
+      false
+    );
+    await appOff.clock.advance(TO_START);
+    await flush();
+    expect(FakeNotification.created.length).toBe(0);
+    await appOff.service.stop();
+  });
+
+  test('settings: get / set / listeners; a bad patch is refused', async () => {
+    const { service, clock } = await notifySetup({ notify: {} });
+    expect((await service.getNotifySettings()).settings.enabled).toBe(false);
+    const seen = [];
+    service.onNotifySettings((s) => seen.push(s));
+    expect(await service.setNotifySettings({ enabled: 'yes' })).toEqual({
+      ok: false,
+      error: 'invalid-settings'
+    });
+    const result = await service.setNotifySettings({ enabled: true });
+    expect(result.ok).toBe(true);
+    expect(result.settings.enabled).toBe(true);
+    expect(service.notifySettings().enabled).toBe(true);
+    expect(seen.length).toBe(1);
+    // switched on now: the race start notifies
+    await flush();
+    await clock.advance(TO_START);
+    await flush();
+    expect(FakeNotification.created.length).toBe(1);
+    await service.stop();
+  });
+});
+
+// --- RPE (feature 4): replay any past session -------------------------------
+describe('live service — replay any past session (RPE)', () => {
+  const PATH = '2026/2026-10-11_Singapore_Grand_Prix/2026-10-10_Sprint/';
+  const KEY = '2026_2026-10-11_Singapore_Grand_Prix_2026-10-10_Sprint';
+  const INDEX = {
+    Meetings: [
+      {
+        Name: 'Singapore Grand Prix',
+        Location: 'Marina Bay',
+        Sessions: [
+          {
+            Type: 'Race',
+            Name: 'Sprint',
+            StartDate: '2026-10-10T17:00:00',
+            GmtOffset: '08:00:00',
+            Path: PATH
+          }
+        ]
+      }
+    ]
+  };
+
+  test('listArchive: same gate as fetchArchive; the token goes to F1 only; cached', async () => {
+    const off = await setup({ enabled: false, token: VALID });
+    expect(await off.service.listArchive(2026)).toEqual({
+      ok: false,
+      error: 'disabled'
+    });
+    const signedOut = await setup({ token: null });
+    expect(await signedOut.service.listArchive(2026)).toEqual({
+      ok: false,
+      error: 'signed-out'
+    });
+    const calls = [];
+    const { service } = await setup({
+      token: VALID,
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), auth: init?.headers?.Authorization });
+        return new Response(JSON.stringify(INDEX), { status: 200 });
+      }
+    });
+    expect(await service.listArchive(1990)).toEqual({
+      ok: false,
+      error: 'invalid-year'
+    });
+    const listing = await service.listArchive(2026);
+    expect(listing).toMatchObject({
+      ok: true,
+      year: 2026,
+      meetings: [
+        {
+          name: 'Singapore Grand Prix',
+          sessions: [
+            { name: 'Sprint', type: 'Race', path: PATH, sessionKey: KEY }
+          ]
+        }
+      ]
+    });
+    const f1 = calls.filter((c) => c.url.includes('/Index.json'));
+    expect(f1).toEqual([
+      {
+        url: 'https://livetiming.formula1.com/static/2026/Index.json',
+        auth: `Bearer ${VALID}`
+      }
+    ]);
+    await service.listArchive(2026);
+    expect(calls.filter((c) => c.url.includes('/Index.json'))).toHaveLength(1);
+  });
+
+  test('listArchive { refresh: true } skips the cache, but not for an answer under 30 s old (V4 m-C)', async () => {
+    let fetches = 0;
+    const { service, clock } = await setup({
+      token: VALID,
+      fetchImpl: async (url) => {
+        if (String(url).includes('/Index.json')) fetches++;
+        return new Response(JSON.stringify(INDEX), { status: 200 });
+      }
+    });
+    expect(await service.listArchive(2026)).toMatchObject({ ok: true });
+    expect(fetches).toBe(1);
+    // a click right after the answer: still the cached one
+    expect(await service.listArchive(2026, { refresh: true })).toMatchObject({
+      ok: true,
+      year: 2026
+    });
+    expect(fetches).toBe(1);
+    await clock.advance(31_000);
+    // without refresh the 10-min cache still answers …
+    await service.listArchive(2026);
+    expect(fetches).toBe(1);
+    // … with it F1 is asked again
+    expect(await service.listArchive(2026, { refresh: true })).toMatchObject({
+      ok: true,
+      year: 2026
+    });
+    expect(fetches).toBe(2);
+  });
+
+  test('loadReplay: key from listArchive → LOAD_REPLAY with path + token; status.replay follows the engine; attach passes replay', async () => {
+    const { service, host, statuses } = await setup({
+      token: VALID,
+      fetchImpl: async () => new Response(JSON.stringify(INDEX))
+    });
+    expect(await service.loadReplay(KEY)).toEqual({
+      ok: false,
+      error: 'unknown-session'
+    });
+    await service.listArchive(2026);
+    const pending = service.loadReplay(KEY);
+    await flush();
+    const engine = host.engines.at(-1);
+    const request = engine.sent.find((m) => m.type === ENGINE_MSG.LOAD_REPLAY);
+    expect(request).toMatchObject({
+      sessionPath: PATH,
+      token: VALID,
+      name: 'Singapore Grand Prix · Sprint'
+    });
+    engine.send({
+      type: ENGINE_MSG.REPLAY_STATUS,
+      replay: {
+        state: 'downloading',
+        sessionKey: KEY,
+        progress: 0.4,
+        bytes: 99,
+        junk: 'x'
+      }
+    });
+    expect(service.status().replay).toEqual({
+      state: 'downloading',
+      sessionKey: KEY,
+      progress: 0.4,
+      bytes: 99
+    });
+    engine.send({
+      type: ENGINE_MSG.REPLY,
+      id: request.id,
+      ok: true,
+      sessionKey: KEY,
+      lines: 50,
+      bytes: 1234
+    });
+    expect(await pending).toEqual({
+      ok: true,
+      sessionKey: KEY,
+      lines: 50,
+      bytes: 1234
+    });
+    expect(statuses.at(-1).replay?.state).toBe('downloading');
+    expect(JSON.stringify(statuses)).not.toContain(VALID);
+
+    const attaching = service.attach(
+      { sessionKey: KEY, replay: true },
+      () => {}
+    );
+    await flush();
+    const att = engine.sent.find((m) => m.type === ENGINE_MSG.ATTACH);
+    expect(att).toMatchObject({ sessionKey: KEY, replay: true });
+    engine.send({
+      type: ENGINE_MSG.REPLY,
+      id: att.id,
+      ok: true,
+      sessionKey: KEY,
+      meta: null
+    });
+    expect((await attaching).ok).toBe(true);
+  });
+
+  test('a download the engine can no longer finish shows as an error; sign-out cancels it', async () => {
+    const { service, host } = await setup({ token: VALID });
+    const pending = service.loadReplay(PATH);
+    await flush();
+    const engine = host.engines.at(-1);
+    engine.send({
+      type: ENGINE_MSG.REPLAY_STATUS,
+      replay: { state: 'downloading', sessionKey: KEY, progress: 0.1 }
+    });
+    await service.signOut();
+    expect(engine.sent.some((m) => m.type === ENGINE_MSG.CANCEL_REPLAY)).toBe(
+      true
+    );
+    expect(service.status().replay).toMatchObject({
+      state: 'error',
+      error: 'signed-out'
+    });
+    expect(
+      engine.sent.find((m) => m.type === ENGINE_MSG.CANCEL_REPLAY)
+    ).toMatchObject({ reason: 'signed-out' });
+    // the engine's own end report never overwrites main's reason
+    engine.send({
+      type: ENGINE_MSG.REPLAY_STATUS,
+      replay: {
+        state: 'error',
+        sessionKey: KEY,
+        progress: 0,
+        error: 'cancelled'
+      }
+    });
+    expect(service.status().replay).toMatchObject({ error: 'signed-out' });
+    engine.send({
+      type: ENGINE_MSG.REPLAY_STATUS,
+      replay: { state: 'downloading', sessionKey: KEY, progress: 0.2 }
+    });
+    engine.crash(1);
+    expect(service.status().replay).toMatchObject({
+      state: 'error',
+      error: 'engine-exited'
+    });
+    expect((await pending).ok).toBe(false);
+    expect(await service.loadReplay('not a path/')).toEqual({
+      ok: false,
+      error: 'invalid-session'
+    });
+  });
+
+  test('sanitizeReplayStatus keeps the documented fields only', () => {
+    expect(sanitizeReplayStatus({ state: 'nope', sessionKey: KEY })).toBeNull();
+    expect(
+      sanitizeReplayStatus({ state: 'ready', sessionKey: '../x' })
+    ).toBeNull();
+    expect(
+      sanitizeReplayStatus({
+        state: 'error',
+        sessionKey: KEY,
+        progress: 7,
+        error: 'Not A Code',
+        path: '/home/x'
+      })
+    ).toEqual({ state: 'error', sessionKey: KEY, progress: 1 });
   });
 });

@@ -4,7 +4,8 @@
  * token like the real one (re-read on every hello), logs every message it
  * gets to $STUB_LOG and answers `handoff` with `ack`, `quit` by exiting.
  *
- *   STUB_EVENTS=1  after `ready`, send a `position` then an `event click`
+ *   STUB_EVENTS=1  in the same write as `ready`, send a `position`, an
+ *                  `event click` and a `menuAction` (Open TracingInsights)
  *   STUB_ROUND3=1  after `ready`, send a bubbleAction, a panelAction close
  *                  and a walk's `position` (round 3)
  *   STUB_CAPS=a,b  `ready.caps` (default `duo`, like an old pet)
@@ -54,20 +55,33 @@ const server = createServer((conn) => {
         const caps = (process.env.STUB_CAPS ?? 'duo')
           .split(',')
           .filter(Boolean);
-        conn.write(
-          `${JSON.stringify({ kind: 'ready', protocol: 1, version: 'stub', caps, pid: process.pid })}\n`
-        );
-        if (process.env.STUB_CRASH === '1')
-          setTimeout(() => process.exit(3), 50);
+        const first = [
+          {
+            kind: 'ready',
+            protocol: 1,
+            version: 'stub',
+            caps,
+            pid: process.pid
+          }
+        ];
+        // In the same write as `ready`, so they reach Electron in one chunk
+        // (the click comes before Electron has pushed its menus).
         if (process.env.STUB_EVENTS === '1') {
-          conn.write(
-            `${JSON.stringify({ kind: 'position', x: 40, y: 60, displayId: 'd1', secondSide: 'right' })}\n`
-          );
-          conn.write(`${JSON.stringify({ kind: 'event', event: 'click' })}\n`);
-          conn.write(
-            `${JSON.stringify({ kind: 'menuAction', id: 'tray.open-tracinginsights' })}\n`
+          first.push(
+            {
+              kind: 'position',
+              x: 40,
+              y: 60,
+              displayId: 'd1',
+              secondSide: 'right'
+            },
+            { kind: 'event', event: 'click' },
+            { kind: 'menuAction', id: 'tray.open-tracinginsights' }
           );
         }
+        conn.write(first.map((m) => `${JSON.stringify(m)}\n`).join(''));
+        if (process.env.STUB_CRASH === '1')
+          setTimeout(() => process.exit(3), 50);
         if (process.env.STUB_ROUND3 === '1') {
           for (const message of [
             { kind: 'event', event: 'bubbleAction', id: 'mute' },

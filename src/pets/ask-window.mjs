@@ -116,6 +116,10 @@ export function askNavigation(url, appOrigin) {
   if (!isAppOrigin(parsed.origin, appOrigin))
     return { kind: 'outside', url: parsed.href };
   if (parsed.pathname === ASK_PATH) return { kind: 'stay' };
+  // `https://<app>//evil.example/x` has the path `//evil.example/x`, which
+  // the main window would resolve to another origin: open it outside.
+  if (parsed.pathname.startsWith('//'))
+    return { kind: 'outside', url: parsed.href };
   return {
     kind: 'main',
     path: `${parsed.pathname}${parsed.search}${parsed.hash}`

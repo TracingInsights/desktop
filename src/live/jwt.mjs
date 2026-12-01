@@ -26,7 +26,15 @@ const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
 function base64UrlToBytes(segment) {
   const b64 = segment.replace(/-/g, '+').replace(/_/g, '/');
   const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-  return new Uint8Array(Buffer.from(padded, 'base64'));
+  // Node / Electron main: Buffer. A browser (the companion extension imports
+  // session-refresh.mjs, which decodes claims here) has no Buffer: atob.
+  if (typeof globalThis.Buffer === 'function') {
+    return new Uint8Array(globalThis.Buffer.from(padded, 'base64'));
+  }
+  const binary = globalThis.atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 
 /**

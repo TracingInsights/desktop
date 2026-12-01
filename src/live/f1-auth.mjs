@@ -11,11 +11,17 @@
  *   id / policy scraped from account.formula1.com (as FastF1's discovery),
  *   and the access token's `subscriptionToken` claim is taken.
  * - C: a pasted JWT or `login-session` value (Advanced).
- * - Silent renewal: the same partition in a hidden window, 60 s.
+ * - Silent renewal: first over HTTP (session-refresh.mjs: the token's CSG
+ *   `SessionId` → RefreshSession → RetrieveSubscriber, no window), then, only
+ *   if that fails, the same partition in a hidden window, 60 s.
+ * - Daily HTTP refresh (`refreshOverHttp()`, run by index.mjs): HTTP only,
+ *   never a window, only when the token's `iat` is over 24 h old.
  *
  * Any F1 account is accepted (LT-11: no SubscriptionStatus gate). The token
- * goes only to the token store; this module never sends it anywhere and
- * never logs it, a cookie value, a `code=` URL or a token response.
+ * goes only to the token store; this module never sends it anywhere (the
+ * HTTP refresh sends only its `SessionId` claim, to F1's CSG / account APIs)
+ * and never logs it, a SessionId, a cookie value, a `code=` URL or a token
+ * response.
  *
  * Electron is injected (`BrowserWindow`, `session`, `net`) so the flow runs
  * under `bun test` with fakes; the pure helpers are exported for tests.
@@ -30,6 +36,10 @@ import {
   tokenFromLoginSessionCookie,
   tokenInfo
 } from './jwt.mjs';
+import {
+  createMemoryConfigCache,
+  refreshSubscriptionToken
+} from './session-refresh.mjs';
 
 /** The sign-in window's own cookie store (§6 rule 5). */
 export const F1_PARTITION = 'persist:f1-account';
@@ -359,8 +369,12 @@ export function denyAllPermissions(ses, say) {
  *   setTimeout?: typeof setTimeout,
  *   clearTimeout?: typeof clearTimeout,
  *   platform?: string,
- *   random?: (n: number) => Buffer
+ *   random?: (n: number) => Buffer,
+ *   fetchImpl?: typeof fetch,
+ *   refreshTimeoutMs?: number
  * }} deps
+ *   `fetchImpl`: the HTTP refresh's fetch (default: the F1 partition's
+ *   session fetch, else `net.fetch`, else global fetch).
  */
 export function createF1Auth({
   BrowserWindow,
@@ -375,7 +389,9 @@ export function createF1Auth({
   setTimeout: setTimer = setTimeout,
   clearTimeout: clearTimer = clearTimeout,
   platform = process.platform,
-  random = randomBytes
+  random = randomBytes,
+  fetchImpl,
+  refreshTimeoutMs
 }) {
   const ua =
     userAgent && !/electron/i.test(userAgent)
@@ -727,6 +743,92 @@ export function createF1Auth({
     };
   }
 
+  // --- HTTP refresh (session-refresh.mjs) ----------------------------------
+
+  /** F1's account config (public script values), 24 h. */
+  const configCache = createMemoryConfigCache();
+  /** @type {Promise<{ ok: true } | { ok: false, error: string }> | null} */
+  let httpFlight = null;
+
+  /**
+   * The refresh's fetch: anonymous (session-refresh sends
+   * `credentials: 'omit'`), on the F1 partition's session so it never uses
+   * the app window's session.
+   * @type {typeof fetch}
+   */
+  const httpFetch = (url, init) => {
+    if (fetchImpl) return fetchImpl(url, init);
+    const ses = partitionSession();
+    ses?.setUserAgent?.(ua);
+    if (typeof ses?.fetch === 'function') return ses.fetch(url, init);
+    if (typeof net?.fetch === 'function') return net.fetch(url, init);
+    return globalThis.fetch(url, init);
+  };
+
+  function storedToken() {
+    try {
+      const token = tokenStore.load();
+      return typeof token === 'string' && token ? token : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * One HTTP refresh at a time (a daily check and a renewal share it). The
+   * new token is stored only when the store still holds the token it started
+   * from (no sign-out or paste meanwhile), it is usable and its `exp` is
+   * later than the stored one's (the same rule as the window renewal).
+   * @param {boolean} force  false = only when the token's iat is ≥ 24 h old
+   * @returns {Promise<{ ok: true } | { ok: false, error: string }>}
+   *   errors: session-refresh.mjs's, plus 'signed-out', 'superseded', 'store-failed'
+   */
+  function httpRefresh(force) {
+    if (httpFlight) return httpFlight;
+    const run = (async () => {
+      const start = storedToken();
+      if (!start) return { ok: false, error: 'signed-out' };
+      const r = await refreshSubscriptionToken({
+        token: start,
+        fetchImpl: httpFetch,
+        now,
+        force,
+        cache: configCache,
+        ...(refreshTimeoutMs ? { timeoutMs: refreshTimeoutMs } : {}),
+        log: say
+      });
+      if (!r.ok) return { ok: false, error: r.error };
+      if (storedToken() !== start) {
+        say('token refresh: the stored token changed meanwhile; not saved');
+        return { ok: false, error: 'superseded' };
+      }
+      const info = tokenInfo(r.token);
+      let storedExp;
+      try {
+        storedExp = tokenStore.info()?.exp ?? 0;
+      } catch {
+        // the store's info failed: the start token is still the stored one
+        storedExp = tokenInfo(start)?.exp ?? 0;
+      }
+      if (!info || !isUsable(info, now()) || !(info.exp > storedExp)) {
+        return { ok: false, error: 'not-newer' };
+      }
+      try {
+        tokenStore.save(r.token);
+      } catch {
+        say('token refresh: the token could not be stored');
+        return { ok: false, error: 'store-failed' };
+      }
+      say('token renewed over HTTP');
+      return { ok: true };
+    })().catch(() => ({ ok: false, error: 'refresh-failed' }));
+    httpFlight = run;
+    void run.then(() => {
+      if (httpFlight === run) httpFlight = null;
+    });
+    return run;
+  }
+
   /** Runs one flow at a time; `current` clears when it settles. */
   function start(kind, opts) {
     const flow = runFlow(opts);
@@ -772,17 +874,37 @@ export function createF1Auth({
     },
 
     /**
-     * Hidden window on the same partition; true only when F1 issued a token
-     * newer than the stored one (and it was saved).
+     * Renew without asking the user: over HTTP first (no window), then, if
+     * that fails, a hidden window on the same partition. True only when F1
+     * issued a token newer than the stored one (and it was saved).
+     *
+     * `neededUntil` (epoch ms): the HTTP refresh is forced when the stored
+     * token expires before it, else it runs only when the token is ≥ 24 h
+     * old. Without it (every index.mjs caller: they renew only once the
+     * token runs out before a window) the HTTP refresh is always forced.
+     * @param {{ neededUntil?: number }} [options]
      * @returns {Promise<boolean>}
      */
-    async renewSilently() {
+    async renewSilently({ neededUntil } = {}) {
       if (current) {
         // A sign-in or renewal already runs on this partition: its caller
         // stores the token it gets.
         const r = await current.promise;
         return Boolean(r.ok);
       }
+      const expMs = (tokenStore.info()?.exp ?? 0) * 1000;
+      const force = !Number.isFinite(neededUntil) || expMs < neededUntil;
+      const http = await httpRefresh(force);
+      if (http.ok) return true;
+      // Signed out (or a token pasted) while it ran: no window for an old
+      // token. ('signed-out' = no stored token to start from: the window
+      // runs as before.)
+      if (http.error === 'superseded') return false;
+      if (current) {
+        const r = await current.promise;
+        return Boolean(r.ok);
+      }
+      say(`renewal over HTTP failed (${http.error}); trying the hidden window`);
       const storedExp = tokenStore.info()?.exp ?? 0;
       const r = await start('renew', {
         visible: false,
@@ -798,6 +920,18 @@ export function createF1Auth({
       }
       say('token renewed silently');
       return true;
+    },
+
+    /**
+     * The daily refresh: HTTP only, never a window, and (unless `force`)
+     * only when the stored token's `iat` is ≥ 24 h old (else `not-due`).
+     * Skipped while a sign-in or renewal window runs (`busy`).
+     * @param {{ force?: boolean }} [options]
+     * @returns {Promise<{ ok: true } | { ok: false, error: string }>}
+     */
+    async refreshOverHttp({ force = false } = {}) {
+      if (current) return { ok: false, error: 'busy' };
+      return httpRefresh(force === true);
     },
 
     /** @returns {Promise<AuthResult>} */

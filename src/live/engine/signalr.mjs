@@ -425,7 +425,13 @@ export function createLiveConnection(options) {
       const headers = { ...baseHeaders };
       if (jar.size) headers.Cookie = jar.header();
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetchImpl(negotiateUrl, {
+      // The token also rides in the negotiate query, as MultiViewer's hub URL
+      // sends it on negotiate and the socket (F1 may bind the subscription to
+      // the connection at negotiate). The OPTIONS probe above carries none.
+      const postUrl = token
+        ? `${negotiateUrl}&authToken=${encodeURIComponent(token)}`
+        : negotiateUrl;
+      const res = await fetchImpl(postUrl, {
         method: 'POST',
         headers,
         redirect: 'error',

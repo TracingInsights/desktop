@@ -91,10 +91,19 @@ export const MAX_MEMORY_CHARS = 256 * 1024 * 1024;
 
 /** Only these directory names are ever treated as sessions (no traversal). */
 export const KEY_RE = /^[A-Za-z0-9_-]{1,160}$/;
+/**
+ * Directory names under `<userData>/live/` that are not recordings: `replay/`
+ * holds the replay slot (./replay.mjs) — never listed, swept, pruned,
+ * deleted or attached as a recording. No real key can collide: keys come from
+ * `SessionInfo.Path` (`<year>_<meeting>_<session>`).
+ */
+export const RESERVED_KEYS = Object.freeze(['replay']);
 
 /** @param {unknown} key */
 export function isValidSessionKey(key) {
-  return typeof key === 'string' && KEY_RE.test(key);
+  return (
+    typeof key === 'string' && KEY_RE.test(key) && !RESERVED_KEYS.includes(key)
+  );
 }
 
 /** @param {unknown} status */
@@ -1223,7 +1232,7 @@ export function createRecorder({
 }
 
 /** @param {Record<string, any>} meta @param {number} bytes @returns {import('../contract.mjs').RecordingMeta} */
-function toRecordingMeta(meta, bytes) {
+export function toRecordingMeta(meta, bytes) {
   /** @type {any} */
   const out = {
     sessionKey: String(meta.sessionKey),
@@ -1246,7 +1255,7 @@ function toRecordingMeta(meta, bytes) {
  * @param {string} dir
  * @returns {AsyncGenerator<string>}
  */
-async function* readLogLines(dir) {
+export async function* readLogLines(dir) {
   const plain = join(dir, FEED_FILE);
   const gz = join(dir, FEED_GZ);
   /** @type {import('node:stream').Readable} */

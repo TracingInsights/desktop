@@ -11,6 +11,9 @@ import {
 import {
   archiveUrl,
   buildArchiveLines,
+  dropEarlierRecordings,
+  encodeSessionPath,
+  splitStreamLine,
   fetchArchive,
   findAnchor,
   inflateZ,
@@ -659,5 +662,249 @@ describe('inflateZ output cap (R1 finding 6)', () => {
       Buffer.alloc(MAX_INFLATED_BYTES + 1, 32)
     ).toString('base64');
     expect(inflateZ(bomb)).toBeNull();
+  });
+});
+
+// V3 M1: F1's real 2026 paths (from the 2026 data repo's session_info.json).
+describe('Unicode session paths (V3 M1)', () => {
+  const SAO = '2026/2026-11-08_São_Paulo_Grand_Prix/2026-11-06_Practice_1/';
+  const SAO_ENCODED =
+    '2026/2026-11-08_S%C3%A3o_Paulo_Grand_Prix/2026-11-06_Practice_1/';
+  const MEX = '2026/2026-11-01_Mexico_City_Grand_Prix/2026-11-01_Race/';
+
+  test('São Paulo and Mexico City paths are valid', () => {
+    expect(isValidSessionPath(SAO)).toBe(true);
+    expect(isValidSessionPath(MEX)).toBe(true);
+    for (const bad of [
+      '2026/São Paulo/x/',
+      '2026/São/../',
+      '2026/a%C3%A3/b/',
+      '2026/São/b/c/'
+    ]) {
+      expect(isValidSessionPath(bad)).toBe(false);
+    }
+  });
+
+  test('archiveUrl percent-encodes the segments; ASCII paths are unchanged', () => {
+    expect(encodeSessionPath(SAO)).toBe(SAO_ENCODED);
+    expect(encodeSessionPath(MEX)).toBe(MEX);
+    const sao = new URL(archiveUrl(ARCHIVE_BASE_URL, true, SAO, 'TimingData'));
+    expect(sao.host).toBe(F1_LIVETIMING_HOST);
+    expect(sao.pathname).toBe(`/static/${SAO_ENCODED}TimingData.jsonStream`);
+    expect(archiveUrl(ARCHIVE_BASE_URL, true, MEX, 'TimingData')).toBe(
+      `${ARCHIVE_BASE_URL}${MEX}TimingData.jsonStream`
+    );
+  });
+
+  test('fetchArchive fills a São Paulo session', async () => {
+    const info = `${BOM}00:00:00.000{"Path":"${SAO}","StartDate":"2026-11-06T11:30:00","GmtOffset":"-03:00:00"}\r\n`;
+    const { impl, calls } = stubFetch({
+      SessionInfo: info,
+      TimingData: TIMING,
+      Heartbeat: HEARTBEAT
+    });
+    const res = await fetchArchive({
+      sessionPath: SAO,
+      token: TOKEN,
+      fetchImpl: impl
+    });
+    expect(res.ok).toBe(true);
+    expect(calls.length).toBeGreaterThan(0);
+    for (const c of calls) {
+      expect(c.url.startsWith(ARCHIVE_BASE_URL + SAO_ENCODED)).toBe(true);
+    }
+  });
+});
+
+// The 2026 Mexico City race folder: Saturday FP3 on day 0, the race on day 1
+// (`1.01:46:23.757`), one clock (2026 data repo, MexicoRaceArchiveFix.py).
+describe('day-prefixed offsets (Mexico City 2026 race archive)', () => {
+  const DAY = 86_400_000;
+  const RACE = DAY + (1 * 3600 + 46 * 60 + 23) * 1000 + 757;
+
+  test('splitStreamLine reads D.HH:MM:SS.mmm', () => {
+    expect(splitStreamLine('1.01:46:23.757{"a":1}')).toEqual({
+      ms: RACE,
+      rest: '{"a":1}'
+    });
+    expect(splitStreamLine('01:46:23.757{}')?.ms).toBe(RACE - DAY);
+    expect(parseJsonStream('1.01:46:23.757{"a":1}\r\n')).toEqual({
+      entries: [{ o: RACE, d: { a: 1 } }],
+      bad: 0
+    });
+  });
+
+  test('dropEarlierRecordings keeps the race and the initial session state', () => {
+    const streams = new Map([
+      ['SessionInfo', [{ o: 0, d: { Name: 'Race' } }]],
+      [
+        'TrackStatus',
+        [
+          { o: 0, d: { Status: '1' } },
+          { o: 5000, d: {} }
+        ]
+      ],
+      [
+        'TimingData',
+        [
+          { o: 0, d: { fp3: true } },
+          { o: 60_000, d: { fp3: true } },
+          { o: RACE, d: { race: true } }
+        ]
+      ]
+    ]);
+    expect(dropEarlierRecordings(streams)).toBe(3);
+    expect(streams.get('SessionInfo')).toEqual([{ o: 0, d: { Name: 'Race' } }]);
+    expect(streams.get('TrackStatus')).toEqual([{ o: 0, d: { Status: '1' } }]);
+    expect(streams.get('TimingData')).toEqual([{ o: RACE, d: { race: true } }]);
+  });
+
+  test('a one-day stream is untouched', () => {
+    const entries = [
+      { o: 0, d: {} },
+      { o: DAY - 1, d: {} }
+    ];
+    const streams = new Map([['TimingData', entries]]);
+    expect(dropEarlierRecordings(streams)).toBe(0);
+    expect(streams.get('TimingData')).toEqual(entries);
+  });
+
+  test('fetchArchive replays the race block, not the Saturday one', async () => {
+    const MEX = '2026/2026-11-01_Mexico_City_Grand_Prix/2026-11-01_Race/';
+    const { impl } = stubFetch({
+      SessionInfo: `${BOM}00:00:00.000{"Path":"${MEX}","StartDate":"2026-11-01T14:00:00","GmtOffset":"-06:00:00"}\r\n`,
+      TimingData: `${BOM}00:00:01.500{"Lines":{"1":{"fp3":true}}}\r\n1.01:46:30.000{"Lines":{"1":{"race":true}}}\r\n`,
+      Heartbeat: `${BOM}1.01:46:40.000{"Utc":"2026-11-01T19:09:14.1234567Z","_kf":true}\r\n`
+    });
+    const res = await fetchArchive({
+      sessionPath: MEX,
+      token: TOKEN,
+      fetchImpl: impl
+    });
+    expect(res.ok).toBe(true);
+    const timing = res.lines
+      .map((l) => JSON.parse(l))
+      .filter((l) => l.t === 'TimingData');
+    expect(timing.map((l) => l.d)).toEqual([{ Lines: { 1: { race: true } } }]);
+    expect(timing[0].u.startsWith('2026-11-01T19:09:04')).toBe(true);
+  });
+});
+
+// V4 m-B: one transient failure no longer fails a whole replay download.
+describe('retries (V4 m-B)', () => {
+  const WEATHER = `${BOM}00:00:05.000{"AirTemp":"30.1"}\r\n`;
+  const flaky = (failures, status, body) => {
+    let n = 0;
+    return () =>
+      ++n <= failures
+        ? new Response('x', { status })
+        : new Response(body, { status: 200 });
+  };
+  const hits = (calls, topic) =>
+    calls.filter((c) => c.url.includes(`/${topic}.jsonStream`)).length;
+
+  test('a 503 then 200 on an optional topic: tried again, the download completes', async () => {
+    const { impl, calls } = stubFetch({
+      SessionInfo: SESSION_INFO,
+      TimingData: TIMING,
+      Heartbeat: HEARTBEAT,
+      WeatherData: flaky(1, 503, WEATHER)
+    });
+    const res = await fetchArchive({
+      sessionPath: PATH,
+      token: TOKEN,
+      fetchImpl: impl,
+      retryDelaysMs: [0, 0]
+    });
+    expect(res.ok).toBe(true);
+    expect(res.topics).toContain('WeatherData');
+    expect(hits(calls, 'WeatherData')).toBe(2);
+  });
+
+  test('a thrown fetch on the probe is tried again', async () => {
+    let n = 0;
+    const { impl: inner } = stubFetch({ SessionInfo: SESSION_INFO });
+    const impl = async (url, init) => {
+      if (++n === 1) throw new TypeError('fetch failed');
+      return inner(url, init);
+    };
+    expect(
+      await probeArchive({
+        sessionPath: PATH,
+        token: TOKEN,
+        fetchImpl: impl,
+        retryDelaysMs: [0, 0]
+      })
+    ).toBe('ready');
+    expect(n).toBe(2);
+  });
+
+  test('three 5xx in a row → network (two retries, never silently incomplete)', async () => {
+    const { impl, calls } = stubFetch({
+      SessionInfo: SESSION_INFO,
+      TimingData: TIMING,
+      Heartbeat: HEARTBEAT,
+      WeatherData: 502
+    });
+    expect(
+      await fetchArchive({
+        sessionPath: PATH,
+        token: TOKEN,
+        fetchImpl: impl,
+        retryDelaysMs: [0, 0]
+      })
+    ).toEqual({ ok: false, error: 'network' });
+    expect(hits(calls, 'WeatherData')).toBe(3);
+  });
+
+  test('a 429 that persists on an optional topic → network, not skipped', async () => {
+    const { impl } = stubFetch({
+      SessionInfo: SESSION_INFO,
+      TimingData: TIMING,
+      Heartbeat: HEARTBEAT,
+      WeatherData: 429
+    });
+    expect(
+      await fetchArchive({
+        sessionPath: PATH,
+        token: TOKEN,
+        fetchImpl: impl,
+        retryDelaysMs: [0, 0]
+      })
+    ).toEqual({ ok: false, error: 'network' });
+  });
+
+  test('a 404 is not retried', async () => {
+    const { impl, calls } = stubFetch({
+      SessionInfo: SESSION_INFO,
+      TimingData: TIMING,
+      Heartbeat: HEARTBEAT
+    });
+    const res = await fetchArchive({
+      sessionPath: PATH,
+      token: TOKEN,
+      fetchImpl: impl,
+      retryDelaysMs: [0, 0]
+    });
+    expect(res.ok).toBe(true);
+    expect(hits(calls, 'WeatherData')).toBe(1);
+  });
+
+  test('an abort during the wait ends at once, without another request', async () => {
+    const outer = new AbortController();
+    const { impl, calls } = stubFetch({ SessionInfo: 503 });
+    const started = Date.now();
+    const pending = probeArchive({
+      sessionPath: PATH,
+      token: TOKEN,
+      fetchImpl: impl,
+      signal: outer.signal,
+      retryDelaysMs: [60_000, 60_000]
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    outer.abort();
+    expect(await pending).toBe('network');
+    expect(calls.length).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });

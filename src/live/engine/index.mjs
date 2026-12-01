@@ -15,13 +15,15 @@
  * timeout). The token stays in memory inside the connection's getToken call.
  */
 import { join } from 'node:path';
-import { ENGINE_MSG, sessionKeyFromPath } from '../contract.mjs';
+import { ENGINE_MSG, REPLAY_TOPICS, sessionKeyFromPath } from '../contract.mjs';
 import { createAttachments } from './attach.mjs';
+import { isArchiveSessionPath } from './archive-index.mjs';
 import {
   createRecorder,
   isClosedStatus,
   isValidSessionKey
 } from './recorder.mjs';
+import { createReplayStore } from './replay.mjs';
 
 /** Error codes FETCH_ARCHIVE may reply with (contract ENGINE_MSG.FETCH_ARCHIVE). */
 export const ARCHIVE_ERRORS = Object.freeze([
@@ -29,6 +31,15 @@ export const ARCHIVE_ERRORS = Object.freeze([
   'auth',
   'network',
   'unknown-session'
+]);
+
+/** Error codes LOAD_REPLAY may reply with (besides the archive's). */
+export const REPLAY_ERRORS = Object.freeze([
+  ...ARCHIVE_ERRORS,
+  'invalid-session',
+  'disk',
+  'superseded',
+  'cancelled'
 ]);
 
 /** Time main gets to answer NEED_TOKEN. */
@@ -68,11 +79,14 @@ export const RESUBSCRIBE_DELAY_MS = 2_000;
  * @param {number} [options.resubscribeDelayMs]
  * @param {() => Promise<(opts: any) => Promise<any>>} [options.loadFetchArchive]
  *   LT-16 archive fetcher (./archive.mjs `fetchArchive`), loaded on first use
+ *   (also the replay download, feature 4)
+ * @param {(config: { rootDir: string, log: (msg: string) => void }) => ReturnType<typeof createReplayStore>} [options.createReplayStore]
  */
 export function createEngine({
   post,
   createConnection,
   createRecorder: makeRecorder = (cfg) => createRecorder(cfg),
+  createReplayStore: makeReplayStore = (cfg) => createReplayStore(cfg),
   log = () => {},
   setTimeout: setTimeoutImpl = globalThis.setTimeout,
   clearTimeout: clearTimeoutImpl = globalThis.clearTimeout,
@@ -88,6 +102,14 @@ export function createEngine({
   let recorder = null;
   /** @type {ReturnType<typeof createAttachments> | null} */
   let attachments = null;
+  /** feature 4: the replay slot and its own attachments (never live lines) */
+  /** @type {ReturnType<typeof createReplayStore> | null} */
+  let replayStore = null;
+  /** @type {ReturnType<typeof createAttachments> | null} */
+  let replayAttachments = null;
+  /** the running replay download, one at a time */
+  /** @type {{ key: string, abort: AbortController, promise: Promise<Record<string, unknown>> } | null} */
+  let replayRun = null;
   /** @type {Connection | null} */
   let conn = null;
   /** connection state from signalr: 'connecting' | 'live' | 'error' */
@@ -276,7 +298,10 @@ export function createEngine({
     for (const waiter of [...tokenWaiters]) waiter(null);
     // Flush + close the session synchronously first: main may kill us soon.
     const closing = recorder ? recorder.disconnect() : Promise.resolve();
-    if (reason === 'quit') recorder?.stop();
+    if (reason === 'quit') {
+      recorder?.stop();
+      replayRun?.abort.abort('cancelled');
+    }
     postStatus();
     if (old) {
       try {
@@ -344,7 +369,200 @@ export function createEngine({
     rec.start().catch((err) => {
       log(`engine: recorder start failed (${errMessage(err)})`);
     });
+    try {
+      const store = makeReplayStore({
+        rootDir: join(config.userDataDir, 'live'),
+        log
+      });
+      replayStore = store;
+      replayAttachments = createAttachments({
+        recorder: store,
+        send: (batch) => send(batch),
+        log,
+        ...(yieldTurn ? { yieldTurn } : {})
+      });
+      // the slot outlives the process: tell main what it holds
+      store
+        .sweep()
+        .then(() => {
+          const held = store.current();
+          if (held && !replayRun)
+            postReplayStatus({
+              state: 'ready',
+              sessionKey: held.sessionKey,
+              name: held.meta.name,
+              progress: 1,
+              bytes: held.meta.bytes,
+              lines: held.meta.messages
+            });
+        })
+        .catch(() => {});
+    } catch (err) {
+      log(`engine: replay slot unavailable (${errMessage(err)})`);
+    }
     postStatus();
+  }
+
+  // -------------------------------------------------------------------------
+  // feature 4: replay any past session (docs/LIVE_TIMING_FEATURES_PLAN.md)
+  // -------------------------------------------------------------------------
+
+  /** @param {Record<string, unknown>} replay */
+  function postReplayStatus(replay) {
+    send({ type: ENGINE_MSG.REPLAY_STATUS, replay });
+  }
+
+  /**
+   * Download one session's archive (REPLAY_TOPICS) into the replay slot.
+   * The held key answers at once; the same key while running joins the run;
+   * another key aborts the running one ('superseded'). The token goes only
+   * to fetchArchive (livetiming.formula1.com).
+   * @param {any} msg
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  function loadReplay(msg) {
+    const sessionPath = msg.sessionPath;
+    if (!isArchiveSessionPath(sessionPath))
+      return Promise.resolve({ ok: false, error: 'invalid-session' });
+    const key = sessionKeyFromPath(sessionPath);
+    if (
+      !replayStore ||
+      !replayAttachments ||
+      !/^[A-Za-z0-9_-]{1,160}$/.test(key)
+    )
+      return Promise.resolve({ ok: false, error: 'invalid-session' });
+    const token = typeof msg.token === 'string' && msg.token ? msg.token : null;
+    // The live feed is the source while a session runs here (LT-16 rule).
+    if (recorder?.archiveInfo(key)?.active)
+      return Promise.resolve({ ok: false, error: 'not-yet' });
+    if (replayRun && replayRun.key === key) return replayRun.promise;
+    const held = replayStore.current();
+    // reuse the slot only when its archive was complete (Finalised / Ends)
+    if (held && held.sessionKey === key && held.complete && !replayRun) {
+      const ready = {
+        state: 'ready',
+        sessionKey: key,
+        name: held.meta.name,
+        progress: 1,
+        bytes: held.meta.bytes,
+        lines: held.meta.messages
+      };
+      postReplayStatus(ready);
+      return Promise.resolve({
+        ok: true,
+        sessionKey: key,
+        lines: held.meta.messages,
+        bytes: held.meta.bytes
+      });
+    }
+    if (!token) return Promise.resolve({ ok: false, error: 'auth' });
+    if (replayRun) replayRun.abort.abort('superseded');
+    const abort = new AbortController();
+    const name =
+      typeof msg.name === 'string' ? msg.name.slice(0, 200) : undefined;
+    const run = {
+      key,
+      abort,
+      promise: /** @type {Promise<Record<string, unknown>>} */ (
+        Promise.resolve()
+      )
+    };
+    run.promise = replayDownload(run, sessionPath, token, name).finally(() => {
+      if (replayRun === run) replayRun = null;
+    });
+    replayRun = run;
+    return run.promise;
+  }
+
+  /**
+   * @param {{ key: string, abort: AbortController }} run
+   * @param {string} sessionPath @param {string} token @param {string | undefined} name
+   */
+  async function replayDownload(run, sessionPath, token, name) {
+    const { key, abort } = run;
+    const store = /** @type {ReturnType<typeof createReplayStore>} */ (
+      replayStore
+    );
+    const base = { sessionKey: key, ...(name ? { name } : {}) };
+    let lastPct = -1;
+    postReplayStatus({ state: 'downloading', ...base, progress: 0, bytes: 0 });
+    /** @param {string} error */
+    const failed = (error) => {
+      if (replayRun === run || error !== 'superseded')
+        postReplayStatus({ state: 'error', ...base, progress: 0, error });
+      return { ok: false, error };
+    };
+    // the abort reason is the error code (superseded, cancelled, or main's
+    // CANCEL_REPLAY reason: signed-out, kill-switch, timeout)
+    const aborted = () => {
+      const reason = abort.signal.reason;
+      return typeof reason === 'string' && /^[a-z0-9-]{1,64}$/.test(reason)
+        ? reason
+        : 'cancelled';
+    };
+    let result;
+    try {
+      const fetchArchive = await loadFetchArchive();
+      result = await fetchArchive({
+        sessionPath,
+        token,
+        topics: REPLAY_TOPICS,
+        userAgent: config?.userAgent,
+        log,
+        signal: abort.signal,
+        epoch: 0,
+        onProgress: (
+          /** @type {{ files: number, totalFiles: number, bytes: number }} */ p
+        ) => {
+          if (abort.signal.aborted) return;
+          const total = Math.max(1, p.totalFiles);
+          // files done, never 1 before the lines are stored
+          const progress = Math.min(0.99, p.files / total);
+          const pct = Math.floor(progress * 100);
+          if (pct === lastPct) return;
+          lastPct = pct;
+          postReplayStatus({
+            state: 'downloading',
+            ...base,
+            progress: pct / 100,
+            bytes: p.bytes
+          });
+        }
+      });
+    } catch (err) {
+      log(`engine: replay download failed (${errMessage(err)})`);
+      return failed(abort.signal.aborted ? aborted() : 'network');
+    }
+    if (abort.signal.aborted) return failed(aborted());
+    if (!result?.ok || !Array.isArray(result.lines)) {
+      return failed(
+        ARCHIVE_ERRORS.includes(result?.error) ? result.error : 'network'
+      );
+    }
+    // attachments on the old slot end before its files go (Windows locks open files)
+    replayAttachments?.detachAll();
+    const saved = await store.save(key, result.lines, {
+      path: sessionPath,
+      ...(name ? { name } : {})
+    });
+    if (abort.signal.aborted) return failed(aborted());
+    if (!saved.ok) return failed('disk');
+    const meta = store.metaFor(key);
+    postReplayStatus({
+      state: 'ready',
+      sessionKey: key,
+      name: name || meta?.name || key,
+      progress: 1,
+      bytes: saved.bytes,
+      lines: saved.lines
+    });
+    log(`engine: replay ${key}: ${saved.lines} lines, ${saved.bytes} bytes`);
+    return {
+      ok: true,
+      sessionKey: key,
+      lines: saved.lines,
+      bytes: saved.bytes
+    };
   }
 
   /**
@@ -459,6 +677,20 @@ export function createEngine({
               typeof msg.reason === 'string' ? msg.reason : undefined
             );
           case ENGINE_MSG.ATTACH: {
+            if (msg.replay === true) {
+              // feature 4: the replay slot (never the recordings)
+              const result = replayAttachments
+                ? await replayAttachments.attach({
+                    attachId: msg.attachId,
+                    sessionKey:
+                      typeof msg.sessionKey === 'string'
+                        ? msg.sessionKey
+                        : undefined
+                  })
+                : { ok: false, error: 'no-recording' };
+              reply(msg.id, result);
+              return;
+            }
             const result = await attachments.attach({
               attachId: msg.attachId,
               sessionKey:
@@ -468,7 +700,9 @@ export function createEngine({
             return;
           }
           case ENGINE_MSG.DETACH: {
-            const ok = attachments.detach(msg.attachId);
+            const ok =
+              attachments.detach(msg.attachId) ||
+              Boolean(replayAttachments?.detach(msg.attachId));
             if (msg.id !== undefined)
               reply(
                 msg.id,
@@ -483,6 +717,20 @@ export function createEngine({
           }
           case ENGINE_MSG.FETCH_ARCHIVE: {
             reply(msg.id, await archive(msg));
+            return;
+          }
+          case ENGINE_MSG.LOAD_REPLAY: {
+            reply(msg.id, await loadReplay(msg));
+            return;
+          }
+          case ENGINE_MSG.CANCEL_REPLAY: {
+            replayRun?.abort.abort(
+              typeof msg.reason === 'string' &&
+                /^[a-z0-9-]{1,64}$/.test(msg.reason)
+                ? msg.reason
+                : 'cancelled'
+            );
+            if (msg.id !== undefined) reply(msg.id, { ok: true });
             return;
           }
           case ENGINE_MSG.DELETE_RECORDING: {
@@ -507,6 +755,12 @@ export function createEngine({
     },
     get attachments() {
       return attachments;
+    },
+    get replayStore() {
+      return replayStore;
+    },
+    get replayAttachments() {
+      return replayAttachments;
     }
   };
 }

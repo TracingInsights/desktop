@@ -31,6 +31,11 @@
  *   Then the account gate and the schedule are skipped: switching on
  *   connects at once (the engine never sends a token to loopback). Any
  *   other host in the variable is ignored.
+ * - Daily HTTP refresh: 30 s after start and every 6 h, when signed in with
+ *   the switch on and the kill switch off, `auth.refreshOverHttp()` renews a
+ *   token whose iat is over 24 h old over HTTP (session-refresh.mjs; never
+ *   a window). A failure is logged ("[live/f1-auth] daily token refresh:
+ *   failed (<code>)") and leaves the account state alone.
  * - Dev: TIF1AI_LIVE_RENEW_NOW=1 runs one silent renewal 10 s after start
  *   (signed in, switch on, kill switch off) and logs
  *   "[live/f1-auth] silent renewal: ok|failed" — never the token. A failure
@@ -40,7 +45,7 @@
  * injected by tests): a broken live module must never stop the app opening.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +58,14 @@ import {
   sessionKeyFromPath
 } from './contract.mjs';
 import { createLiveSettings } from './settings.mjs';
+// NTF (feature 13): session-start notifications. Import-free module, already
+// loaded through settings.mjs.
+import {
+  NOTIFIED_FILE,
+  createDesktopSessionShow,
+  createFileNotifiedMemory,
+  createSessionNotifyScheduler
+} from './session-notify.mjs';
 import {
   parseSchedule,
   SCHEDULE_CACHE_FILE,
@@ -101,6 +114,10 @@ export const ENGINE_IDLE_STOP_MS = 30_000;
 export const SCHEDULE_SETTLE_MS = 15_000;
 /** TIF1AI_LIVE_RENEW_NOW=1: the one test renewal runs this long after start. */
 export const DEV_RENEW_NOW_DELAY_MS = 10_000;
+/** Daily HTTP token refresh: first check this long after start … */
+export const DAILY_REFRESH_FIRST_DELAY_MS = 30_000;
+/** … then every this (it refreshes only once the token's iat is ≥ 24 h old). */
+export const DAILY_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 /** Dev loopback mode: the forced window lasts this long. */
 const DEV_WINDOW_MS = 4 * 60 * 60 * 1000;
 /** Renew before a window when the token expires before its end + this (§4.2). */
@@ -219,6 +236,58 @@ export function sanitizeEngineSession(raw) {
   }
   return out;
 }
+
+// --- RPE (feature 4): replay any past session -------------------------------
+
+/** listArchive answers are reused this long (F1's season index changes after each session). */
+export const ARCHIVE_INDEX_CACHE_MS = 10 * 60 * 1000;
+/**
+ * V4 m-C: `listArchive(year, { refresh: true })` (the replay panel's refresh
+ * button) skips the cache, except for an answer younger than this, so
+ * repeated clicks never hammer F1.
+ */
+export const ARCHIVE_INDEX_REFRESH_MIN_MS = 30 * 1000;
+/** A whole race with CarData.z / Position.z on a slow link. */
+export const REPLAY_REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
+const REPLAY_STATES = new Set(['downloading', 'ready', 'error']);
+
+/**
+ * Keep only LiveStatus['replay'] fields (contract.mjs ReplayStatus) from an
+ * engine REPLAY_STATUS; null when it is not one.
+ * @param {any} raw
+ */
+export function sanitizeReplayStatus(raw) {
+  if (
+    !raw ||
+    typeof raw !== 'object' ||
+    !REPLAY_STATES.has(raw.state) ||
+    typeof raw.sessionKey !== 'string' ||
+    !/^[A-Za-z0-9_-]{1,160}$/.test(raw.sessionKey)
+  ) {
+    return null;
+  }
+  const progress = Number(raw.progress);
+  /** @type {Record<string, unknown>} */
+  const out = {
+    state: raw.state,
+    sessionKey: raw.sessionKey,
+    progress: Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0
+  };
+  if (typeof raw.name === 'string' && raw.name)
+    out.name = raw.name.slice(0, 200);
+  if (Number.isSafeInteger(raw.bytes) && raw.bytes >= 0) out.bytes = raw.bytes;
+  if (Number.isSafeInteger(raw.lines) && raw.lines >= 0) out.lines = raw.lines;
+  if (
+    raw.state === 'error' &&
+    typeof raw.error === 'string' &&
+    /^[a-z0-9-]{1,64}$/.test(raw.error)
+  ) {
+    out.error = raw.error;
+  }
+  return out;
+}
+
+// --- end RPE ------------------------------------------------------------------
 
 /**
  * Assemble the LiveStatus (contract.mjs) from the service's parts.
@@ -452,6 +521,13 @@ export function createLiveService(deps) {
   let killSwitch = null;
   let notifier = null;
   let scheduler = null;
+  // NTF: "Notify me when a session starts" (session-notify.mjs). Runs with
+  // the switch off and signed out: it needs only the schedule, never F1.
+  /** @type {ReturnType<typeof createSessionNotifyScheduler> | null} */
+  let sessionNotifier = null;
+  let notifySettleTimer = null;
+  /** @type {Set<(settings: object) => void>} */
+  const notifyListeners = new Set();
 
   let currentToken = null;
   let signingIn = false;
@@ -482,6 +558,9 @@ export function createLiveService(deps) {
   let settleTimer = null;
   /** TIF1AI_LIVE_RENEW_NOW=1: the one test renewal */
   let devRenewTimer = null;
+  /** The daily HTTP refresh check (re-armed after each run). */
+  let dailyTimer = null;
+  let dailyRunning = false;
   let nextRequestId = 1;
   /** id → { resolve, timer } */
   const pending = new Map();
@@ -490,6 +569,16 @@ export function createLiveService(deps) {
   /** LT-20: radio.mjs, loaded on the first clip; its clip cache */
   let radioModule = null;
   let radioClips = null;
+  // --- RPE (feature 4): replay any past session ---------------------------
+  /** engine/archive-index.mjs, loaded on the first listArchive */
+  let indexModule = null;
+  /** year → { at, listing } (listArchive answers, ARCHIVE_INDEX_CACHE_MS) */
+  const archiveIndexCache = new Map();
+  /** sessionKey → { path, name } from listArchive answers (loadReplay by key) */
+  const archivePaths = new Map();
+  /** LiveStatus.replay (absent until a loadReplay) */
+  let replayStatus = null;
+  // --- end RPE --------------------------------------------------------------
 
   const listeners = new Set();
   let lastStatusJson = '';
@@ -638,6 +727,68 @@ export function createLiveService(deps) {
   }
 
   /**
+   * The daily HTTP refresh (owner decision 30 Nov): HTTP only, no window.
+   * Runs only signed in, switch on, kill switch off, not in loopback dev
+   * mode and with no renewal or sign-in in flight; f1-auth skips a token
+   * younger than 24 h (`not-due`). A failure is only logged: it never sets
+   * needs-sign-in or sends a notification (as devRenewNow).
+   */
+  async function dailyRefresh() {
+    if (stopped || unavailable || !auth || dailyRunning) return;
+    if (typeof auth.refreshOverHttp !== 'function') return;
+    if (!currentToken || !enabled() || killed() || target.dev) return;
+    if (renewFlight || signInFlight || signingIn) return;
+    const say = (message) => {
+      try {
+        (log.info ?? log.warn).call(log, `[live/f1-auth] ${message}`);
+      } catch {
+        // logging never breaks the service
+      }
+    };
+    dailyRunning = true;
+    let result;
+    try {
+      result = await auth.refreshOverHttp();
+    } catch {
+      result = { ok: false, error: 'refresh-failed' };
+    } finally {
+      dailyRunning = false;
+    }
+    if (stopped) return;
+    if (result?.ok === true) {
+      await refreshToken();
+      if (tokenUsable(currentToken)) {
+        renewFailed = false;
+        // A window that could not connect for want of a token: connect now
+        // (connect() returns at once when already connected).
+        if (currentWindow && !connected) void connect('user');
+      }
+      emit();
+      say('daily token refresh: ok');
+    } else if (
+      result?.error !== 'not-due' &&
+      result?.error !== 'no-subscription'
+    ) {
+      const code = /^[a-z-]{1,40}$/.test(String(result?.error))
+        ? result.error
+        : 'error';
+      say(`daily token refresh: failed (${code})`);
+    }
+  }
+
+  /** @param {number} delay */
+  function scheduleDailyRefresh(delay) {
+    if (stopped || unavailable) return;
+    if (dailyTimer) clearTimer(dailyTimer);
+    dailyTimer = setTimer(() => {
+      dailyTimer = null;
+      void dailyRefresh().finally(() =>
+        scheduleDailyRefresh(DAILY_REFRESH_INTERVAL_MS)
+      );
+    }, delay);
+  }
+
+  /**
    * A token that may be sent now, else null. A still-valid token is used
    * even after a failed renewal (the account shows needs-sign-in, but the
    * session is recorded until the token runs out). An expired one is
@@ -678,6 +829,20 @@ export function createLiveService(deps) {
         void stopEngine('off');
       }
     }, ENGINE_IDLE_STOP_MS);
+  }
+
+  // RPE: a download that can no longer finish shows as an error, never as
+  // 'downloading' for ever (engine gone, sign-out, kill switch).
+  function replayInterrupted(error) {
+    if (replayStatus?.state !== 'downloading') return;
+    replayStatus = { ...replayStatus, state: 'error', error };
+    delete replayStatus.bytes;
+  }
+
+  function cancelReplay(error) {
+    if (replayStatus?.state !== 'downloading') return;
+    post({ type: ENGINE_MSG.CANCEL_REPLAY, reason: error });
+    replayInterrupted(error);
   }
 
   function failPending(error) {
@@ -744,6 +909,7 @@ export function createLiveService(deps) {
     engineSession = null;
     routes.clear();
     failPending('engine-exited');
+    replayInterrupted('engine-exited'); // RPE
     if (current.intentional || stopped) {
       emit();
       return;
@@ -778,6 +944,7 @@ export function createLiveService(deps) {
     engineSession = null;
     routes.clear();
     failPending('engine-stopped');
+    replayInterrupted('engine-stopped'); // RPE
     cancelIdleStop();
     try {
       current.port.postMessage({ type: ENGINE_MSG.DISCONNECT, reason });
@@ -828,6 +995,25 @@ export function createLiveService(deps) {
       case ENGINE_MSG.SESSION_STATUS:
         safe(() => scheduler?.noteSessionStatus?.(msg.sessionKey, msg.status));
         break;
+      case ENGINE_MSG.REPLAY_STATUS: {
+        // RPE: the replay slot's download (sanitised field by field)
+        const next = sanitizeReplayStatus(msg.replay);
+        if (!next) break;
+        // main already set why this download ended (sign-out, kill switch)
+        if (
+          next.state === 'error' &&
+          replayStatus?.state === 'error' &&
+          replayStatus.sessionKey === next.sessionKey
+        )
+          break;
+        replayStatus = next;
+        // the kill switch flipped outside a session window: stop here too
+        if (next.state === 'downloading' && killed()) {
+          cancelReplay('kill-switch');
+        }
+        emit();
+        break;
+      }
       case ENGINE_MSG.REPLY: {
         const entry = pending.get(msg.id);
         if (!entry) break;
@@ -956,6 +1142,7 @@ export function createLiveService(deps) {
     if (owner !== scheduler) return;
     currentWindow = null;
     disconnect(reason === 'kill-switch' ? 'kill-switch' : 'window-ended');
+    if (reason === 'kill-switch') cancelReplay('kill-switch'); // RPE
     emit();
   }
 
@@ -1074,7 +1261,10 @@ export function createLiveService(deps) {
       dev: target.dev
     });
     // F3: the page re-attaches when this moves past its attachment's value.
-    return { ...built, engineGeneration };
+    // RPE: `replay` only once a loadReplay ran (older pages ignore it)
+    return replayStatus
+      ? { ...built, engineGeneration, replay: { ...replayStatus } }
+      : { ...built, engineGeneration };
   }
 
   function emit() {
@@ -1098,7 +1288,73 @@ export function createLiveService(deps) {
     }
   }
 
+  // --- NTF: session-start notifications ------------------------------------
+
+  function startSessionNotifier() {
+    if (sessionNotifier || stopped || unavailable) return;
+    try {
+      sessionNotifier = createSessionNotifyScheduler({
+        getSessions: () => safe(() => getSessions(), []) ?? [],
+        getSettings: () => settings.get().notify,
+        show: createDesktopSessionShow({
+          Notification: deps.Notification,
+          focusMain: (path) => deps.focusMain?.(path),
+          getAppSettings: deps.getNotificationSettings,
+          // V3 m17: no reload when the dashboard is already showing
+          currentMainUrl: () =>
+            deps.getMainWindow?.()?.webContents?.getURL?.() ?? null,
+          log: (message) => logFn('warn', message)
+        }),
+        // V3 m16: shown notices survive a restart (an update within the
+        // late window must not notify twice)
+        notified: createFileNotifiedMemory({
+          path: join(userDataDir, NOTIFIED_FILE),
+          fs: deps.notifyFs ?? { readFileSync, writeFileSync, renameSync },
+          now
+        }),
+        // never while the kill switch is off (fail-open, like the scheduler)
+        killSwitch,
+        now,
+        setTimer,
+        clearTimer,
+        log: logFn
+      });
+      const started = sessionNotifier.start();
+      if (started && typeof started.catch === 'function') {
+        started.catch((error) =>
+          log.warn('[live] session notify:', error?.name)
+        );
+      }
+      // The pets' first schedule fetch may land after this: plan again.
+      notifySettleTimer = setTimer(() => {
+        notifySettleTimer = null;
+        void sessionNotifier?.reevaluate();
+      }, SCHEDULE_SETTLE_MS);
+    } catch (error) {
+      log.warn('[live] session notify failed:', error?.name);
+      sessionNotifier = null;
+    }
+  }
+
+  function stopSessionNotifier() {
+    if (notifySettleTimer) clearTimer(notifySettleTimer);
+    notifySettleTimer = null;
+    safe(() => sessionNotifier?.stop());
+    sessionNotifier = null;
+  }
+
+  function notifySettingsReply() {
+    /** @type {{ ok: true, settings: object, appNotifications?: boolean }} */
+    const reply = { ok: true, settings: settings.get().notify };
+    const app = safe(() => deps.getNotificationSettings?.());
+    if (app && typeof app === 'object') {
+      reply.appNotifications = app.notifications !== false;
+    }
+    return reply;
+  }
+
   const onResume = () => {
+    safe(() => sessionNotifier?.reevaluate());
     safe(() => scheduler?.reevaluate?.());
     emit();
   };
@@ -1174,6 +1430,8 @@ export function createLiveService(deps) {
           void devRenewNow();
         }, DEV_RENEW_NOW_DELAY_MS);
       }
+      if (!unavailable) scheduleDailyRefresh(DAILY_REFRESH_FIRST_DELAY_MS);
+      startSessionNotifier();
       emit();
     },
 
@@ -1185,12 +1443,53 @@ export function createLiveService(deps) {
       if (restartTimer) clearTimer(restartTimer);
       if (devRenewTimer) clearTimer(devRenewTimer);
       devRenewTimer = null;
+      if (dailyTimer) clearTimer(dailyTimer);
+      dailyTimer = null;
       powerMonitor?.removeListener?.('resume', onResume);
+      stopSessionNotifier();
+      notifyListeners.clear();
       const done = stopEngine('quit');
       stopped = true;
       listeners.clear();
       radioClips?.clear();
       await done;
+    },
+
+    // --- NTF: session-start notification settings (menu, strip) -----------
+
+    /** The current settings, synchronously (the app menu's checkboxes). */
+    notifySettings() {
+      return settings.get().notify;
+    },
+
+    /**
+     * `{ ok, settings, appNotifications? }` — appNotifications false = the
+     * app-wide notifications switch (pets settings) is off, so nothing shows.
+     */
+    async getNotifySettings() {
+      return notifySettingsReply();
+    },
+
+    /** @param {unknown} patch a partial NotifySettings (booleans only) */
+    async setNotifySettings(patch) {
+      const result = settings.update({ notify: patch });
+      if (!result.ok) return fail(result.error);
+      safe(() => sessionNotifier?.reevaluate());
+      const current = settings.get().notify;
+      for (const listener of notifyListeners) {
+        try {
+          listener(current);
+        } catch {
+          // a listener must not stop the others
+        }
+      }
+      return notifySettingsReply();
+    },
+
+    /** @param {(settings: object) => void} callback */
+    onNotifySettings(callback) {
+      notifyListeners.add(callback);
+      return () => notifyListeners.delete(callback);
     },
 
     /** Re-plan windows (schedule changed, resume). */
@@ -1265,6 +1564,7 @@ export function createLiveService(deps) {
 
     async signOut() {
       if (!(await guard())) return fail('unavailable');
+      cancelReplay('signed-out'); // RPE
       try {
         await auth.signOut();
       } catch (error) {
@@ -1317,6 +1617,7 @@ export function createLiveService(deps) {
       routes.set(attachId, onBatch);
       const payload = { attachId };
       if (input?.sessionKey) payload.sessionKey = input.sessionKey;
+      if (input?.replay === true) payload.replay = true; // RPE: the replay slot
       const reply = await request(ENGINE_MSG.ATTACH, payload);
       if (!reply?.ok) {
         routes.delete(attachId);
@@ -1441,6 +1742,139 @@ export function createLiveService(deps) {
       }
       return result;
     },
+
+    // --- RPE (feature 4): replay any past session -------------------------
+
+    /**
+     * F1's season index (`static/<year>/Index.json`, token to
+     * livetiming.formula1.com only) → the sessions a user can replay. Same
+     * gate as fetchArchive: switch on, kill switch off, an F1 account.
+     * Answers are cached for ARCHIVE_INDEX_CACHE_MS; the session paths are
+     * remembered so loadReplay can take a key. `{ refresh: true }` (V4 m-C,
+     * 0.3.1) skips the cache unless the answer is younger than
+     * ARCHIVE_INDEX_REFRESH_MIN_MS.
+     * @param {number} year
+     * @param {{ refresh?: boolean }} [options]
+     */
+    async listArchive(year, options) {
+      if (!(await guard())) return fail('unavailable');
+      if (!enabled() || killed()) return fail('disabled');
+      let mod;
+      try {
+        indexModule ??= import('./engine/archive-index.mjs');
+        mod = await indexModule;
+      } catch (error) {
+        indexModule = null;
+        log.warn('[live] archive index module failed to load:', error?.name);
+        return fail('unavailable');
+      }
+      if (!mod.isValidArchiveYear(year)) return fail('invalid-year');
+      const cached = archiveIndexCache.get(year);
+      const maxAge =
+        options?.refresh === true
+          ? ARCHIVE_INDEX_REFRESH_MIN_MS
+          : ARCHIVE_INDEX_CACHE_MS;
+      if (cached && now() - cached.at < maxAge) {
+        return { ok: true, ...cached.listing };
+      }
+      const token = await usableToken({ notify: false });
+      if (!token) return fail(currentToken ? 'needs-sign-in' : 'signed-out');
+      const result = await mod.fetchArchiveIndex({
+        year,
+        token,
+        fetchImpl,
+        userAgent,
+        log: (message) => logFn('info', `[live] ${message}`)
+      });
+      if (!result?.ok) return fail(result?.error ?? 'network');
+      const listing = mod.toArchiveListing(result);
+      if (!listing) return fail('invalid-index');
+      archiveIndexCache.set(year, { at: now(), listing });
+      for (const meeting of listing.meetings) {
+        for (const session of meeting.sessions) {
+          archivePaths.set(session.sessionKey, {
+            path: session.path,
+            name: [meeting.name, session.name].filter(Boolean).join(' · ')
+          });
+        }
+      }
+      return { ok: true, ...listing };
+    },
+
+    /**
+     * Download one past session's archive into the replay slot (engine,
+     * REPLAY_TOPICS); progress goes out as `LiveStatus.replay`. `ref` is a
+     * session key from this app's listArchive answers (or a recording here)
+     * or a valid SessionInfo.Path. The page attaches with `{ replay: true }`.
+     * @param {string} ref
+     */
+    async loadReplay(ref) {
+      if (!(await guard())) return fail('unavailable');
+      if (!enabled() || killed()) return fail('disabled');
+      let mod;
+      try {
+        indexModule ??= import('./engine/archive-index.mjs');
+        mod = await indexModule;
+      } catch {
+        indexModule = null;
+        return fail('unavailable');
+      }
+      /** @type {string | null} */
+      let sessionPath;
+      let name;
+      if (mod.isArchiveSessionPath(ref)) {
+        sessionPath = ref;
+        name = archivePaths.get(sessionKeyFromPath(ref))?.name;
+      } else if (
+        typeof ref === 'string' &&
+        /^[A-Za-z0-9_-]{1,160}$/.test(ref)
+      ) {
+        const known = archivePaths.get(ref);
+        if (known) {
+          sessionPath = known.path;
+          name = known.name;
+        } else {
+          // a recording on this device (its meta.json), never the page's word
+          let radio;
+          try {
+            radioModule ??= import('./radio.mjs');
+            radio = await radioModule;
+            sessionPath = await radio.sessionPathFromMeta({
+              userDataDir,
+              sessionKey: ref,
+              readFile: (path) => readFile(path, 'utf8'),
+              join,
+              keyFromPath: sessionKeyFromPath
+            });
+          } catch {
+            sessionPath = null;
+          }
+        }
+      } else {
+        return fail('invalid-session');
+      }
+      if (!sessionPath) return fail('unknown-session');
+      const token = await usableToken({ notify: false });
+      if (!token) return fail(currentToken ? 'needs-sign-in' : 'signed-out');
+      const reply = await request(
+        ENGINE_MSG.LOAD_REPLAY,
+        { sessionPath, token, ...(name ? { name } : {}) },
+        REPLAY_REQUEST_TIMEOUT_MS
+      );
+      if (!reply?.ok) {
+        if (reply?.error === 'timeout') cancelReplay('timeout');
+        emit();
+        return fail(reply?.error ?? 'failed');
+      }
+      return {
+        ok: true,
+        sessionKey: reply.sessionKey,
+        lines: Number.isSafeInteger(reply.lines) ? reply.lines : 0,
+        bytes: Number.isSafeInteger(reply.bytes) ? reply.bytes : 0
+      };
+    },
+
+    // --- end RPE ----------------------------------------------------------
 
     /** Tests / diagnostics. */
     _debug: () => ({

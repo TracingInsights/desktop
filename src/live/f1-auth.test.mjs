@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   A1_URL,
   A2_GRACE_MS,
@@ -897,5 +899,162 @@ describe('createF1Auth — renewal, paste, sign-out', () => {
     expect(await running).toEqual({ ok: false, error: 'cancelled' });
     expect(h.tokenStore.load()).toBeNull();
     expect(h.ses.cleared).toBe(1);
+  });
+});
+
+describe('createF1Auth — HTTP refresh first (session-refresh.mjs)', () => {
+  const CONFIG_FIXTURE = readFileSync(
+    join(import.meta.dir, 'fixtures', 'account-config.txt'),
+    'utf8'
+  );
+  const REFRESH =
+    'https://services.prd3.contentdirect.tv/Subscriber/RefreshSession';
+  const RETRIEVE =
+    'https://api.formula1.com/v1/account/Subscriber/RetrieveSubscriber';
+  const SESSION = 'csg-session-abc';
+  /** A token issued `ageH` hours ago, valid `leftH` more hours, with a SessionId. */
+  const sessionToken = (leftH, ageH = 30) =>
+    tokenFor(leftH, { iat: NOW / 1000 - ageH * 3600, SessionId: SESSION });
+
+  /** F1 over HTTP: `refreshStatus` for RefreshSession, `next` from RetrieveSubscriber. */
+  function httpHarness({ next, refreshStatus = 200, onRetrieve } = {}) {
+    return harness({
+      fetch: async (url) => {
+        if (url === CONFIG_SCRIPT_URL)
+          return new Response(CONFIG_FIXTURE, { status: 200 });
+        if (url === REFRESH)
+          return new Response(JSON.stringify({ SessionId: 'csg-new' }), {
+            status: refreshStatus
+          });
+        if (url === RETRIEVE) {
+          await onRetrieve?.();
+          return new Response(
+            JSON.stringify({ data: { subscriptionToken: next } }),
+            { status: 200 }
+          );
+        }
+        return new Response('', { status: 404 });
+      }
+    });
+  }
+
+  it('renewSilently stores a newer token from HTTP without any window', async () => {
+    const next = sessionToken(96, 0);
+    const h = httpHarness({ next });
+    h.tokenStore.setStored(sessionToken(2));
+    expect(await h.auth.renewSilently()).toBe(true);
+    expect(h.windows).toHaveLength(0);
+    expect(h.saved).toEqual([next]);
+    expect(h.fetches.map((f) => f.url)).toEqual([
+      CONFIG_SCRIPT_URL,
+      REFRESH,
+      RETRIEVE
+    ]);
+    // anonymous, on the F1 partition's session
+    expect(h.partitions.every((p) => p === F1_PARTITION)).toBe(true);
+    expect(h.fetches.every((f) => f.init.credentials === 'omit')).toBe(true);
+    const logs = h.logs.join('\n');
+    expect(logs).toContain('token renewed over HTTP');
+    expect(logs).not.toContain(SESSION);
+    expect(logs).not.toContain('csg-new');
+    expect(logs).not.toContain('TEST_APIKEY');
+    expect(logs).not.toMatch(/eyJ[\w-]+\./);
+  });
+
+  it('falls back to the hidden window when HTTP fails', async () => {
+    const h = httpHarness({ next: sessionToken(96, 0), refreshStatus: 401 });
+    h.tokenStore.setStored(sessionToken(2));
+    const result = h.auth.renewSilently();
+    for (let i = 0; i < 4; i++) await flush();
+    expect(h.saved).toEqual([]);
+    expect(h.windows).toHaveLength(1);
+    expect(h.windows[0].opts.show).toBe(false);
+    expect(h.logs.join('\n')).toContain('refresh-rejected');
+    const newer = tokenFor(120);
+    h.changed({
+      name: 'login-session',
+      domain: '.formula1.com',
+      value: cookieValue(newer)
+    });
+    expect(await result).toBe(true);
+    expect(h.saved).toEqual([newer]);
+  });
+
+  it('forces the HTTP refresh only when the token runs out before neededUntil', async () => {
+    const next = sessionToken(96, 0);
+    // a young token (2 h old) that lasts past neededUntil: not due → window
+    const h = httpHarness({ next });
+    h.tokenStore.setStored(sessionToken(48, 2));
+    void h.auth.renewSilently({ neededUntil: NOW + 24 * 3600e3 });
+    for (let i = 0; i < 4; i++) await flush();
+    expect(h.fetches).toHaveLength(0);
+    expect(h.windows).toHaveLength(1);
+    // the same token, needed past its expiry: forced over HTTP
+    const h2 = httpHarness({ next });
+    h2.tokenStore.setStored(sessionToken(48, 2));
+    expect(
+      await h2.auth.renewSilently({ neededUntil: NOW + 72 * 3600e3 })
+    ).toBe(true);
+    expect(h2.windows).toHaveLength(0);
+    expect(h2.saved).toEqual([next]);
+  });
+
+  it('refreshOverHttp: daily, HTTP only, never a window', async () => {
+    const next = sessionToken(96, 0);
+    const young = httpHarness({ next });
+    young.tokenStore.setStored(sessionToken(60, 5));
+    expect(await young.auth.refreshOverHttp()).toEqual({
+      ok: false,
+      error: 'not-due'
+    });
+    expect(young.fetches).toHaveLength(0);
+
+    const old = httpHarness({ next });
+    old.tokenStore.setStored(sessionToken(60, 25));
+    expect(await old.auth.refreshOverHttp()).toEqual({ ok: true });
+    expect(old.saved).toEqual([next]);
+
+    const failing = httpHarness({ next, refreshStatus: 500 });
+    failing.tokenStore.setStored(sessionToken(60, 25));
+    expect(await failing.auth.refreshOverHttp()).toEqual({
+      ok: false,
+      error: 'refresh-failed'
+    });
+    await flush();
+    expect(failing.windows).toHaveLength(0);
+    expect(failing.saved).toEqual([]);
+
+    const signedOut = httpHarness({ next });
+    expect(await signedOut.auth.refreshOverHttp()).toEqual({
+      ok: false,
+      error: 'signed-out'
+    });
+    expect(signedOut.fetches).toHaveLength(0);
+  });
+
+  it('does not store a token that arrives after sign-out', async () => {
+    /** @type {any} */
+    let h = null;
+    h = httpHarness({
+      next: sessionToken(96, 0),
+      onRetrieve: async () => {
+        await h.auth.signOut();
+      }
+    });
+    h.tokenStore.setStored(sessionToken(2));
+    expect(await h.auth.renewSilently()).toBe(false);
+    expect(h.saved).toEqual([]);
+    expect(h.tokenStore.load()).toBeNull();
+    expect(h.windows).toHaveLength(0);
+  });
+
+  it('does not store a token that is not newer than the stored one', async () => {
+    const h = httpHarness({ next: sessionToken(50, 0) });
+    h.tokenStore.setStored(sessionToken(50));
+    expect(await h.auth.refreshOverHttp({ force: true })).toEqual({
+      ok: false,
+      error: 'not-newer'
+    });
+    expect(h.saved).toEqual([]);
   });
 });

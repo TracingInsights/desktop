@@ -25,7 +25,7 @@
  *   failures are never cached.
  */
 import { ARCHIVE_BASE_URL, F1_LIVETIMING_HOST } from './contract.mjs';
-import { isValidSessionPath } from './engine/archive.mjs';
+import { encodeSessionPath, isValidSessionPath } from './engine/archive.mjs';
 
 /** `TeamRadio/<file>.<mp3|m4a|aac>` — one file in F1's TeamRadio folder. */
 export const CLIP_PATH_RE = /^TeamRadio\/[A-Za-z0-9_.-]+\.(mp3|m4a|aac)$/;
@@ -68,7 +68,9 @@ export function clipUrl(sessionPath, clipPath) {
   }
   let url;
   try {
-    url = new URL(`${ARCHIVE_BASE_URL}${sessionPath}${clipPath}`);
+    url = new URL(
+      `${ARCHIVE_BASE_URL}${encodeSessionPath(sessionPath)}${clipPath}`
+    );
   } catch {
     return null;
   }
@@ -81,7 +83,8 @@ export function clipUrl(sessionPath, clipPath) {
     url.password ||
     url.search ||
     url.hash ||
-    url.pathname !== `${base.pathname}${sessionPath}${clipPath}`
+    url.pathname !==
+      `${base.pathname}${encodeSessionPath(sessionPath)}${clipPath}`
   ) {
     return null;
   }
@@ -349,7 +352,16 @@ export async function sessionPathFromMeta({
       await readFile(join(userDataDir, 'live', sessionKey, 'meta.json'))
     );
   } catch {
-    return null;
+    // RPE (feature 4): a session in the replay slot (engine/replay.mjs)
+    try {
+      meta = JSON.parse(
+        await readFile(
+          join(userDataDir, 'live', 'replay', sessionKey, 'meta.json')
+        )
+      );
+    } catch {
+      return null;
+    }
   }
   const path = meta?.sessionInfo?.Path;
   if (!isValidSessionPath(path)) return null;

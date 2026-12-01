@@ -1,6 +1,6 @@
 {
   "name": "tif1ai-desktop",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "F1 statistics, telemetry, race ratings and an AI chat about Formula 1 history, from TracingInsights. Runs your own models through your computer.",
   "desktopName": "tif1ai-desktop.desktop",

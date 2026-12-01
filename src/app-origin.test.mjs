@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { appOriginsFor, isAppOrigin } from './app-origin.mjs';
+import { appOriginsFor, appPathUrl, isAppOrigin } from './app-origin.mjs';
 import { isTrustedAppSender } from './ipc.mjs';
 import { askNavigation } from './pets/ask-window.mjs';
 
@@ -62,5 +62,32 @@ describe('app origins around the host switch', () => {
     expect(
       askNavigation('https://app.tracinginsights.com.evil.com/', appOrigin).kind
     ).toBe('outside');
+  });
+
+  it('appPathUrl loads app paths only; //evil.example stays in the app', () => {
+    const appUrl = 'https://tracinginsights.com';
+    const appOrigin = appOriginsFor(appUrl);
+    expect(appPathUrl('/stats?x=1#t', appUrl, appOrigin)).toBe(
+      'https://tracinginsights.com/stats?x=1#t'
+    );
+    expect(appPathUrl('//evil.example/x', appUrl, appOrigin)).toBe(appUrl);
+    expect(appPathUrl('https://evil.example/x', appUrl, appOrigin)).toBe(
+      appUrl
+    );
+    expect(
+      appPathUrl('https://app.tracinginsights.com/chat', appUrl, appOrigin)
+    ).toBe('https://app.tracinginsights.com/chat');
+    // One origin instead of the list.
+    expect(appPathUrl('//evil.example/x', appUrl, appUrl)).toBe(appUrl);
+  });
+
+  it('askNavigation sends a protocol-relative path outside, not to the main window', () => {
+    const appOrigin = appOriginsFor('https://tracinginsights.com');
+    expect(
+      askNavigation('https://tracinginsights.com//evil.example/x', appOrigin)
+    ).toEqual({
+      kind: 'outside',
+      url: 'https://tracinginsights.com//evil.example/x'
+    });
   });
 });

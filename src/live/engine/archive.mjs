@@ -24,13 +24,30 @@ export const REQUIRED_ARCHIVE_TOPICS = Object.freeze([
 ]);
 export const ARCHIVE_CONCURRENCY = 3;
 export const ARCHIVE_TIMEOUT_MS = 30_000;
+/**
+ * V4 m-B: a file that failed transiently (5xx, 429, network or timeout) is
+ * tried again after each of these waits before the download gives up.
+ */
+export const ARCHIVE_RETRY_DELAYS_MS = Object.freeze([500, 1000]);
 
-/** `SessionInfo.Path`, e.g. `2026/2026-11-29_Qatar_Grand_Prix/2026-11-29_Race/`. */
-const SESSION_PATH_RE = /^\d{4}\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/$/;
+/**
+ * `SessionInfo.Path`, e.g. `2026/2026-11-29_Qatar_Grand_Prix/2026-11-29_Race/`.
+ * Letters are Unicode (`2026/2026-11-08_São_Paulo_Grand_Prix/…`, V3 M1); URLs
+ * use `encodeSessionPath`.
+ */
+const SESSION_PATH_RE =
+  /^\d{4}\/[\p{L}\p{M}\p{N}_.-]+\/[\p{L}\p{M}\p{N}_.-]+\/$/u;
 /** Topic file names: `TimingData`, `CarData.z`. */
 const TOPIC_RE = /^[A-Za-z][A-Za-z0-9]*(\.z)?$/;
-/** Stream line prefix: offset from stream start. */
-const OFFSET_RE = /^(\d{2,}):(\d{2}):(\d{2})\.(\d{3})/;
+/**
+ * Stream line prefix: offset from stream start, `HH:MM:SS.mmm`, or `D.HH:MM:SS.mmm`
+ * past a day (the 2026 Mexico City race archive holds a Saturday block on day 0
+ * and the race on day 1, one clock: `1.01:46:23.757`).
+ */
+const OFFSET_RE = /^(?:(\d+)\.)?(\d{2,}):(\d{2}):(\d{2})\.(\d{3})/;
+const DAY_MS = 86_400_000;
+/** Topics whose offset-0 initial state survives `dropEarlierRecordings` (a later block has none). */
+const KEEP_INITIAL_STATE = new Set(['SessionInfo', 'TrackStatus']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 /**
@@ -45,6 +62,15 @@ export function isValidSessionPath(path) {
     .split('/')
     .filter(Boolean)
     .every((seg) => !/^\.+$/.test(seg));
+}
+
+/**
+ * A valid session path as it goes into a URL: each segment percent-encoded
+ * (UTF-8), so `São` → `S%C3%A3o`. ASCII paths come back unchanged.
+ * @param {string} path a valid session path
+ */
+export function encodeSessionPath(path) {
+  return path.split('/').map(encodeURIComponent).join('/');
 }
 
 /** @param {unknown} topic */
@@ -96,7 +122,8 @@ export function archiveUrl(base, tokenAllowed, sessionPath, topic) {
   if (!isValidSessionPath(sessionPath))
     throw new Error('live archive: invalid session path');
   if (!isValidTopic(topic)) throw new Error('live archive: invalid topic');
-  const url = new URL(`${base}${sessionPath}${topic}.jsonStream`);
+  const encodedPath = encodeSessionPath(sessionPath);
+  const url = new URL(`${base}${encodedPath}${topic}.jsonStream`);
   const baseUrl = new URL(base);
   if (url.host !== baseUrl.host || url.protocol !== baseUrl.protocol) {
     throw new Error('live archive: URL left the allowed host');
@@ -111,7 +138,7 @@ export function archiveUrl(base, tokenAllowed, sessionPath, topic) {
       'live archive: token URL must be https://' + F1_LIVETIMING_HOST
     );
   }
-  if (!url.pathname.startsWith(baseUrl.pathname + sessionPath)) {
+  if (!url.pathname.startsWith(baseUrl.pathname + encodedPath)) {
     throw new Error('live archive: URL path escaped the session folder');
   }
   return url.href;
@@ -126,8 +153,10 @@ export function splitStreamLine(line) {
   const m = OFFSET_RE.exec(line);
   if (!m) return null;
   const ms =
-    ((Number(m[1]) * 60 + Number(m[2])) * 60 + Number(m[3])) * 1000 +
-    Number(m[4]);
+    (((Number(m[1] ?? 0) * 24 + Number(m[2])) * 60 + Number(m[3])) * 60 +
+      Number(m[4])) *
+      1000 +
+    Number(m[5]);
   return { ms, rest: line.slice(m[0].length) };
 }
 
@@ -159,6 +188,32 @@ export function parseJsonStream(text) {
     }
   }
   return { entries, bad };
+}
+
+/**
+ * A session folder that holds two recordings on one clock (2026 Mexico City
+ * race: ~20 min of Saturday FP3 on day 0, the race from `1.01:46`): keeps only
+ * the latest day's lines, plus the offset-0 initial state of SessionInfo and
+ * TrackStatus. A one-day stream is returned as is. Mutates `streams`; returns
+ * the number of entries dropped.
+ * @param {Map<string, Array<{ o: number, d: unknown }>>} streams
+ */
+export function dropEarlierRecordings(streams) {
+  let lastDay = 0;
+  for (const entries of streams.values())
+    for (const e of entries)
+      lastDay = Math.max(lastDay, Math.floor(e.o / DAY_MS));
+  if (lastDay === 0) return 0;
+  const from = lastDay * DAY_MS;
+  let dropped = 0;
+  for (const [topic, entries] of streams) {
+    const kept = entries.filter(
+      (e) => e.o >= from || (e.o === 0 && KEEP_INITIAL_STATE.has(topic))
+    );
+    dropped += entries.length - kept.length;
+    streams.set(topic, kept);
+  }
+  return dropped;
 }
 
 /**
@@ -382,7 +437,8 @@ async function getText({
   fetchImpl,
   userAgent,
   signal,
-  timeoutMs
+  timeoutMs,
+  onBytes
 }) {
   /** @type {Record<string, string>} */
   const headers = { 'User-Agent': userAgent, Accept: '*/*' };
@@ -430,9 +486,11 @@ async function getText({
     // Read chunk by chunk: the timeout is a stall timeout (no progress for
     // `timeoutMs`), so a large CarData.z on a slow link still completes.
     if (!res.body?.getReader) {
+      const buf = await res.arrayBuffer();
+      safeBytes(onBytes, buf.byteLength);
       return {
         kind: 'ok',
-        text: new TextDecoder('utf-8').decode(await res.arrayBuffer())
+        text: new TextDecoder('utf-8').decode(buf)
       };
     }
     const reader = res.body.getReader();
@@ -442,6 +500,7 @@ async function getText({
       const { done, value } = await reader.read();
       if (done) break;
       arm();
+      safeBytes(onBytes, value?.byteLength ?? 0);
       text += decoder.decode(value, { stream: true });
     }
     return { kind: 'ok', text: text + decoder.decode() };
@@ -454,6 +513,54 @@ async function getText({
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener?.('abort', onAbort);
+  }
+}
+
+/** V4 m-B: worth another try (a server hiccup, rate limit or network blip). */
+function isTransient(res) {
+  return (
+    res.kind === 'network' ||
+    (res.kind === 'status' && (res.status >= 500 || res.status === 429))
+  );
+}
+
+/** Resolves true after `ms`, false at once when `signal` aborts. */
+function pause(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const done = (/** @type {boolean} */ ok) => {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(ok);
+    };
+    const onAbort = () => done(false);
+    const timer = setTimeout(() => done(true), ms);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * V4 m-B: `getText`, tried again after each wait in `retryDelaysMs` while
+ * the answer is transient; never after an abort.
+ * @param {Parameters<typeof getText>[0] & { retryDelaysMs?: readonly number[] }} args
+ */
+async function getTextRetrying(args) {
+  let res = await getText(args);
+  for (const wait of args.retryDelaysMs ?? ARCHIVE_RETRY_DELAYS_MS) {
+    if (!isTransient(res) || args.signal?.aborted) break;
+    if (!(await pause(wait, args.signal))) break;
+    res = await getText(args);
+  }
+  return res;
+}
+
+/** A progress callback never breaks the fetch. */
+function safeBytes(fn, n) {
+  if (!fn || !n) return;
+  try {
+    fn(n);
+  } catch {
+    // ignore
   }
 }
 
@@ -470,7 +577,11 @@ async function getText({
  * @property {AbortSignal} [signal]
  * @property {number} [epoch]               `e` of every line (default 0)
  * @property {number} [timeoutMs]           per file (default 30 s)
+ * @property {readonly number[]} [retryDelaysMs] waits before each retry (default ARCHIVE_RETRY_DELAYS_MS)
  * @property {string} [baseUrlForTests]     loopback only; the token is never sent there
+ * @property {(p: { files: number, totalFiles: number, bytes: number }) => void} [onProgress]
+ *   replay downloads (feature 4): called as bytes arrive and after each file;
+ *   `files` = topic files finished (fetched or skipped), `bytes` = body bytes so far
  */
 
 /** Maps a SessionInfo / required-topic answer onto a probe result. */
@@ -500,6 +611,7 @@ function prepare(opts) {
     fetchImpl: opts.fetchImpl || fetch,
     userAgent: opts.userAgent || defaultUserAgent(),
     timeoutMs: opts.timeoutMs ?? ARCHIVE_TIMEOUT_MS,
+    retryDelaysMs: opts.retryDelaysMs ?? ARCHIVE_RETRY_DELAYS_MS,
     log: (/** @type {string} */ msg) => {
       try {
         opts.log?.(scrub(msg, opts.token));
@@ -537,7 +649,7 @@ async function probeInternal(opts) {
     opts.sessionPath,
     'SessionInfo'
   );
-  const res = await getText({
+  const res = await getTextRetrying({
     url,
     token: opts.token,
     ...ctx,
@@ -560,8 +672,9 @@ function describe(res) {
  * Calls probeArchive first. Concurrency 3, 30 s per file.
  *   401 anywhere → 'auth'; 403 / 404 on SessionInfo / TimingData → 'not-yet';
  *   403 / 404 / other 4xx on an optional topic → skipped (free accounts may
- *   lack CarData.z / Position.z); 5xx, timeout, refused redirect → 'network'
- *   (never a silently incomplete archive).
+ *   lack CarData.z / Position.z); 5xx, 429, timeout, network → tried twice
+ *   more (V4 m-B, ARCHIVE_RETRY_DELAYS_MS), then 'network', as is a refused
+ *   redirect (never a silently incomplete archive).
  * @param {ArchiveOptions} opts
  * @returns {Promise<{ ok: true, lines: string[], topics: string[], anchor: string }
  *   | { ok: false, error: 'not-yet' | 'auth' | 'network' | 'unknown-session' }>}
@@ -592,23 +705,59 @@ export async function fetchArchive(opts) {
   const stop = new AbortController();
   const onOuter = () => stop.abort();
   signal?.addEventListener?.('abort', onOuter, { once: true });
+  if (signal?.aborted) stop.abort();
+
+  const progress = {
+    files: 1,
+    totalFiles: wanted.length,
+    bytes: probe.text?.length ?? 0
+  };
+  const report = () => {
+    if (!opts.onProgress) return;
+    try {
+      opts.onProgress({ ...progress });
+    } catch {
+      // a progress callback never breaks the fetch
+    }
+  };
+  report();
+  const onBytes = opts.onProgress
+    ? (/** @type {number} */ n) => {
+        progress.bytes += n;
+        report();
+      }
+    : undefined;
 
   async function worker() {
     while (queue.length && !failure) {
       const topic = /** @type {string} */ (queue.shift());
       const url = archiveUrl(ctx.base, ctx.tokenAllowed, sessionPath, topic);
-      const res = await getText({ url, token, ...ctx, signal: stop.signal });
+      const res = await getTextRetrying({
+        url,
+        token,
+        ...ctx,
+        signal: stop.signal,
+        onBytes
+      });
       if (failure) return;
       const required = REQUIRED_ARCHIVE_TOPICS.includes(topic);
       ctx.log(`live archive: ${topic} → ${describe(res)}`);
+      progress.files += 1;
       if (res.kind === 'ok') {
         texts.set(topic, res.text);
+        report();
         continue;
       }
+      report();
       let outcome;
       if (res.kind === 'status' && res.status === 401) outcome = 'auth';
       else if (required) outcome = classifyRequired(res);
-      else if (res.kind === 'status' && res.status >= 400 && res.status < 500)
+      else if (
+        res.kind === 'status' &&
+        res.status >= 400 &&
+        res.status < 500 &&
+        res.status !== 429 // V4 m-B: still rate-limited after the retries
+      )
         outcome = 'skip';
       else outcome = 'network';
       if (outcome === 'skip') continue;
@@ -643,6 +792,9 @@ export async function fetchArchive(opts) {
     if (bad) ctx.log(`live archive: ${topic}: ${bad} unreadable lines skipped`);
     streams.set(topic, entries);
   }
+  const stale = dropEarlierRecordings(streams);
+  if (stale)
+    ctx.log(`live archive: ${stale} lines of an earlier recording skipped`);
   if (!streams.get('SessionInfo')?.length) {
     ctx.log('live archive: SessionInfo is empty');
     return { ok: false, error: 'not-yet' };

@@ -57,6 +57,7 @@ import {
   createPetsTray
 } from './tray.mjs';
 import { isTrustedAppSender } from '../ipc.mjs';
+import { appPathUrl } from '../app-origin.mjs';
 
 /** In-memory partition for the pet window + thumbnailer (no network). */
 export const PET_PARTITION = 'tif1ai-pets';
@@ -66,6 +67,8 @@ export const REFRESH_HARD_EXIT_MS = 30_000;
 export const REFRESH_FETCH_MS = 10_000;
 /** Days of on-this-day facts the timeline carries (horizon + today). */
 const FACT_DAYS_AHEAD = 8;
+/** Native menu clicks held before the first menu push (see earlyMenuActions). */
+const MAX_EARLY_MENU_ACTIONS = 4;
 
 const settle = (promise, ms) =>
   Promise.race([
@@ -254,6 +257,19 @@ export function createPetsRuntime(options) {
   });
   /** @type {Map<string, (item: { checked?: boolean }) => void>} */
   let nativeMenuHandlers = new Map();
+  /**
+   * Menu clicks that came before the first native menu push: an adopted pet
+   * still shows the last Electron's menu (same ids), and a click sent right
+   * after `ready` can arrive in the same socket chunk, before the renderer
+   * is native. Replayed after the first push (at most a few), dropped on a
+   * fallback; null once replayed. Refresh mode drops clicks, as before.
+   * @type {{ id: string, checked: boolean|undefined }[] | null}
+   */
+  let earlyMenuActions = [];
+  const runNativeMenuAction = (id, checked) => {
+    const handler = nativeMenuHandlers.get(id);
+    handler?.(checked === undefined ? {} : { checked });
+  };
   const nativePet = options.nativePetPath
     ? createNativePet({
         binaryPath: options.nativePetPath,
@@ -279,8 +295,12 @@ export function createPetsRuntime(options) {
         onEvent: (event, ...args) =>
           controller.petEvent(/** @type {any} */ (event), ...args),
         onMenuAction: (id, checked) => {
-          const handler = nativeMenuHandlers.get(id);
-          handler?.(checked === undefined ? {} : { checked });
+          if (earlyMenuActions) {
+            if (earlyMenuActions.length < MAX_EARLY_MENU_ACTIONS)
+              earlyMenuActions.push({ id, checked });
+            return;
+          }
+          runNativeMenuAction(id, checked);
         },
         onFailure: (reason) => renderer.fallback(reason),
         spawn: options.spawnNative ?? spawn,
@@ -317,7 +337,12 @@ export function createPetsRuntime(options) {
         );
       }
       if (kind === 'electron' && trayWanted) tray?.ensure();
-      if (kind === 'native') pushNativeMenus();
+      if (kind === 'electron') earlyMenuActions = null;
+      if (kind === 'native') {
+        pushNativeMenus();
+        // After this change settles (an action may open a window or quit).
+        queueMicrotask(replayEarlyMenuActions);
+      }
       // The last window closed while the renderer was still pending.
       if (kind !== 'pending' && handOffWhenNative) {
         handOffWhenNative = false;
@@ -436,6 +461,14 @@ export function createPetsRuntime(options) {
     nativePet.setMenu({ tray: trayMenu.items, pet: petMenu.items });
   }
 
+  /** The clicks held before the first menu push (still native), once. */
+  function replayEarlyMenuActions() {
+    const early = earlyMenuActions;
+    earlyMenuActions = null;
+    if (!early || renderer.kind() !== 'native') return;
+    for (const { id, checked } of early) runNativeMenuAction(id, checked);
+  }
+
   // Native pet in use → it owns the tray; Electron's tray only as fallback.
   tray = {
     ensure() {
@@ -461,7 +494,11 @@ export function createPetsRuntime(options) {
     settings,
     createMainWindow,
     getMainWindow,
-    navigateMain: (window, path) => window.loadURL(new URL(path, appUrl).href),
+    // Only app-origin paths (as createWindow in main.mjs): a protocol-relative
+    // path such as `//evil.example/x` from a pop-out or the ask window would
+    // otherwise load another site in the trusted main window.
+    navigateMain: (window, path) =>
+      window.loadURL(appPathUrl(path, appUrl, appOrigin)),
     notify: ({ title, body }) => notify({ title, body, silent: true }),
     ensureTray: () => tray.ensure(),
     loginTarget: () =>
@@ -879,6 +916,8 @@ export function createPetsRuntime(options) {
       };
       mergeNativeState({ userDataDir, settings });
       if (!nativePet) return done('no-pet');
+      // No menu here: clicks are dropped, never replayed after a promote.
+      earlyMenuActions = null;
       const adopted = await nativePet.start({
         allowSpawn: false,
         takeOver: false

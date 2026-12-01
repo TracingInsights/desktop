@@ -82,6 +82,29 @@ contextBridge.exposeInMainWorld('tif1aiDesktop', {
     // LT-20: `{ ok, mime, bytes: ArrayBuffer }` of one team-radio clip
     radioClip: (sessionKey, clipPath) =>
       ipcRenderer.invoke('liveTiming:radioClip', sessionKey, clipPath),
+    // Replay any past session (desktop 0.3.1, optional — feature-detected):
+    // F1's season index → `{ ok, year, meetings }`; one session's archive into
+    // the replay slot → `{ ok, sessionKey, lines, bytes }` (progress in
+    // `status.replay`), then `attach({ sessionKey, replay: true })`.
+    // `{ refresh: true }` (0.3.1, V4 m-C) skips main's 10-min index cache.
+    listArchive: (year, options) =>
+      options?.refresh === true
+        ? ipcRenderer.invoke('liveTiming:listArchive', year, { refresh: true })
+        : ipcRenderer.invoke('liveTiming:listArchive', year),
+    loadReplay: (ref) => ipcRenderer.invoke('liveTiming:loadReplay', ref),
+    // Live features (desktop 0.3.1, optional — the page feature-detects it):
+    // open the panel `id` ('tower', 'track-map', …) in its own app window,
+    // or focus it / set "keep on top" (`{ alwaysOnTop }`) / the overlay
+    // windows' background (`{ background }`, track map + circle). Main builds
+    // the URL from the id; `{ ok, alwaysOnTop, overlay?, background? } |
+    // { ok: false, error }`.
+    popout: (id, options) =>
+      ipcRenderer.invoke('liveTiming:popout', id, options ?? {}),
+    // Session-start notifications (desktop 0.3.1, optional — feature-detected):
+    // `{ ok, settings, appNotifications? }`; the patch is booleans only.
+    getNotifySettings: () => ipcRenderer.invoke('liveTiming:getNotifySettings'),
+    setNotifySettings: (patch) =>
+      ipcRenderer.invoke('liveTiming:setNotifySettings', patch),
     onBatch: (callback) => subscribe('liveTiming:batch', callback),
     onStatus: (callback) => subscribe('liveTiming:statusChanged', callback)
   },

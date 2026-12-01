@@ -445,3 +445,186 @@ describe('liveTiming IPC', () => {
     ]);
   });
 });
+
+// --- RPE (feature 4): replay any past session -------------------------------
+describe('liveTiming IPC — replay (RPE)', () => {
+  const PATH = '2026/2026-10-11_Singapore_Grand_Prix/2026-10-10_Sprint/';
+  const KEY = '2026_2026-10-11_Singapore_Grand_Prix_2026-10-10_Sprint';
+  const listing = {
+    ok: true,
+    year: 2026,
+    meetings: [
+      {
+        name: 'Singapore Grand Prix',
+        location: 'Marina Bay',
+        token: TOKEN,
+        sessions: [
+          {
+            name: 'Sprint',
+            type: 'Race',
+            path: PATH,
+            sessionKey: KEY,
+            dir: '/x'
+          },
+          { name: 'Bad', type: 'Race', path: '../x/', sessionKey: 'x' }
+        ]
+      }
+    ]
+  };
+
+  test('listArchive checks the year and copies the listing field by field', async () => {
+    const { main, service, call } = setup({
+      listArchive: async (year) => (
+        service.calls.push(['listArchive', year]),
+        listing
+      )
+    });
+    expect(await call(LIVE_IPC.LIST_ARCHIVE, main, '2026')).toEqual({
+      ok: false,
+      error: 'invalid-year'
+    });
+    expect(await call(LIVE_IPC.LIST_ARCHIVE, main, 2017)).toEqual({
+      ok: false,
+      error: 'invalid-year'
+    });
+    const result = await call(LIVE_IPC.LIST_ARCHIVE, main, 2026);
+    expect(result).toEqual({
+      ok: true,
+      year: 2026,
+      meetings: [
+        {
+          name: 'Singapore Grand Prix',
+          location: 'Marina Bay',
+          sessions: [
+            { name: 'Sprint', type: 'Race', path: PATH, sessionKey: KEY }
+          ]
+        }
+      ]
+    });
+    expect(service.calls).toEqual([['listArchive', 2026]]);
+  });
+
+  test('listArchive passes { refresh: true } on and nothing else (V4 m-C)', async () => {
+    const { main, service, call } = setup({
+      listArchive: async (...args) => (
+        service.calls.push(['listArchive', ...args]),
+        listing
+      )
+    });
+    await call(LIVE_IPC.LIST_ARCHIVE, main, 2026, { refresh: true });
+    await call(LIVE_IPC.LIST_ARCHIVE, main, 2026, {
+      refresh: 'yes',
+      path: '/'
+    });
+    await call(LIVE_IPC.LIST_ARCHIVE, main, 2026, null);
+    await call(LIVE_IPC.LIST_ARCHIVE, main, 2026);
+    expect(service.calls).toEqual([
+      ['listArchive', 2026, { refresh: true }],
+      ['listArchive', 2026],
+      ['listArchive', 2026],
+      ['listArchive', 2026]
+    ]);
+  });
+
+  test('loadReplay takes a key or a session path; answers counts only', async () => {
+    const { main, service, call } = setup({
+      loadReplay: async (ref) => (
+        service.calls.push(['loadReplay', ref]),
+        {
+          ok: true,
+          sessionKey: KEY,
+          lines: 10,
+          bytes: 20,
+          path: '/secret',
+          token: TOKEN
+        }
+      )
+    });
+    for (const bad of ['../etc/', 'https://evil.example/', 42, null, 'a b'])
+      expect(await call(LIVE_IPC.LOAD_REPLAY, main, bad)).toEqual({
+        ok: false,
+        error: 'invalid-session'
+      });
+    expect(await call(LIVE_IPC.LOAD_REPLAY, main, PATH)).toEqual({
+      ok: true,
+      sessionKey: KEY,
+      lines: 10,
+      bytes: 20
+    });
+    expect(await call(LIVE_IPC.LOAD_REPLAY, main, KEY)).toMatchObject({
+      ok: true
+    });
+    expect(service.calls).toEqual([
+      ['loadReplay', PATH],
+      ['loadReplay', KEY]
+    ]);
+  });
+
+  test('attach passes replay: true through (and only a boolean true)', async () => {
+    const { main, service, call } = setup();
+    await call(LIVE_IPC.ATTACH, main, { sessionKey: KEY, replay: true });
+    await call(LIVE_IPC.ATTACH, main, { sessionKey: KEY, replay: 'yes' });
+    expect(service.calls.filter((c) => c[0] === 'attach')).toEqual([
+      ['attach', { sessionKey: KEY, replay: true }],
+      ['attach', { sessionKey: KEY }]
+    ]);
+  });
+});
+
+// NTF (feature 13): session-start notification settings over IPC.
+describe('liveTiming IPC — notify settings', () => {
+  const SETTINGS = {
+    enabled: true,
+    race: true,
+    sprint: false,
+    qualifying: true,
+    sprintQualifying: false,
+    practice: false
+  };
+
+  test('get answers the settings rebuilt field by field', async () => {
+    const { main, call } = setup({
+      getNotifySettings: async () => ({
+        ok: true,
+        settings: { ...SETTINGS, extra: 'x' },
+        appNotifications: false,
+        token: TOKEN
+      })
+    });
+    expect(await call(LIVE_IPC.GET_NOTIFY_SETTINGS, main)).toEqual({
+      ok: true,
+      settings: SETTINGS,
+      appNotifications: false
+    });
+  });
+
+  test('set forwards only known boolean fields; nothing usable → invalid-settings', async () => {
+    const { main, service, call } = setup({
+      setNotifySettings: async (patch) => (
+        service.calls.push(['setNotifySettings', patch]),
+        { ok: true, settings: { ...SETTINGS, ...patch } }
+      )
+    });
+    for (const bad of [null, 42, 'on', [], { enabled: 'yes' }, { other: true }])
+      expect(await call(LIVE_IPC.SET_NOTIFY_SETTINGS, main, bad)).toEqual({
+        ok: false,
+        error: 'invalid-settings'
+      });
+    expect(
+      await call(LIVE_IPC.SET_NOTIFY_SETTINGS, main, {
+        sprint: true,
+        other: 1,
+        practice: 'x'
+      })
+    ).toEqual({ ok: true, settings: { ...SETTINGS, sprint: true } });
+    expect(service.calls).toEqual([['setNotifySettings', { sprint: true }]]);
+  });
+
+  test('a service without the methods answers failed, never throws', async () => {
+    const { main, call } = setup();
+    expect(await call(LIVE_IPC.GET_NOTIFY_SETTINGS, main)).toEqual({
+      ok: false,
+      error: 'failed'
+    });
+  });
+});

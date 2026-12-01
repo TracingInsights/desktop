@@ -488,6 +488,49 @@ describe('main.mjs pets wiring (electron mocked)', () => {
     expect(prevented('https://example.com/')).toBe(true);
   });
 
+  test('live pop-outs: /live/panel/<id> opens a managed window the live IPC trusts', async () => {
+    const { LIVE_IPC } = await import('../live/contract.mjs');
+    const { POPOUT_CHANNEL } = await import('../live/popout.mjs');
+    const main = mainWindows().at(-1);
+    const before = windows.length;
+    expect(
+      main.webContents.openHandler({ url: `${APP_URL}/live/panel/tower` })
+    ).toEqual({ action: 'deny' });
+    const popout = windows[before];
+    expect(popout.url).toBe(`${APP_URL}/live/panel/tower`);
+    expect(popout.options.webPreferences).toMatchObject({
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    });
+    const fromPopout = {
+      sender: popout.webContents,
+      senderFrame: { url: `${APP_URL}/live/panel/tower` }
+    };
+    expect((await ipcHandlers.get(LIVE_IPC.STATUS)(fromPopout)).protocol).toBe(
+      1
+    );
+    // the page names an id, never a path
+    expect(
+      await ipcHandlers.get(POPOUT_CHANNEL)(fromPopout, '../chat')
+    ).toEqual({ ok: false, error: 'invalid-panel' });
+    expect(
+      await ipcHandlers.get(POPOUT_CHANNEL)(
+        { sender: { id: 'other' }, senderFrame: { url: `${APP_URL}/` } },
+        'tower'
+      )
+    ).toEqual({ ok: false, error: 'untrusted' });
+    // other same-origin opens are unchanged
+    expect(main.webContents.openHandler({ url: `${APP_URL}/stats` })).toEqual({
+      action: 'allow'
+    });
+    popout.close();
+    expect(await ipcHandlers.get(LIVE_IPC.STATUS)(fromPopout)).toEqual({
+      ok: false,
+      error: 'untrusted'
+    });
+  });
+
   test('a settings write the tray cannot show (a walk saving its position) keeps the tray menu', async () => {
     const win = mainWindows().at(-1);
     const tray = trays.at(-1);

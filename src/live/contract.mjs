@@ -87,6 +87,39 @@ export const LIVE_IPC = Object.freeze({
   FETCH_ARCHIVE: 'liveTiming:fetchArchive',
   /** LT-20: (sessionKey, clipPath) → { ok, mime, bytes: ArrayBuffer }; main fetches the clip with the token from livetiming.formula1.com/static/<session path from the recording's meta.json><clipPath> (host-locked, no redirects, 5 MB, 15 s) */
   RADIO_CLIP: 'liveTiming:radioClip',
+  // --- replay any past session (feature 4; app 0.3.1, optional on the page) ---
+  /**
+   * (year: integer ≥ 2018, options?: { refresh: true }) → `{ ok, year, meetings:
+   * ArchiveMeeting[] }` from F1's `static/<year>/Index.json` (token,
+   * livetiming.formula1.com only; answers cached 10 min, `refresh` skips the
+   * cache for an answer older than 30 s — V4 m-C, optional). Errors:
+   * 'invalid-year', 'disabled' (switch off / kill switch), 'signed-out',
+   * 'needs-sign-in', 'auth', 'not-found', 'network', 'invalid-index', 'unavailable'.
+   */
+  LIST_ARCHIVE: 'liveTiming:listArchive',
+  /**
+   * (sessionKey | SessionInfo.Path) → `{ ok, sessionKey, lines, bytes }` once the
+   * whole archive of that session is in the replay slot; progress arrives as
+   * `LiveStatus.replay`. The page then calls `attach({ sessionKey, replay: true })`.
+   * A key must come from this app's last `listArchive` (or a recording here);
+   * a path must be a valid SessionInfo.Path. Errors: listArchive's gate codes +
+   * 'invalid-session', 'unknown-session', 'not-yet', 'auth', 'network', 'disk',
+   * 'superseded' (another loadReplay replaced it), 'cancelled', 'timeout', 'engine-*'.
+   */
+  LOAD_REPLAY: 'liveTiming:loadReplay',
+  // --- session-start notifications (feature 13; app 0.3.1, optional on the page) ---
+  /**
+   * () → `{ ok, settings: NotifySettings, appNotifications? }` (session-notify.mjs;
+   * appNotifications false = the app-wide notifications switch is off).
+   */
+  GET_NOTIFY_SETTINGS: 'liveTiming:getNotifySettings',
+  /**
+   * (patch: Partial<NotifySettings>, booleans only) → the same reply as
+   * GET_NOTIFY_SETTINGS. Errors: 'invalid-settings' (nothing usable in the patch).
+   */
+  SET_NOTIFY_SETTINGS: 'liveTiming:setNotifySettings',
+  // Not in this list: 'liveTiming:popout' (feature 10) is POPOUT_CHANNEL in
+  // ./popout.mjs, registered by registerPopoutIpc rather than createLiveIpc.
   /** main → page events */
   EVENT_BATCH: 'liveTiming:batch',
   EVENT_STATUS: 'liveTiming:statusChanged'
@@ -112,9 +145,37 @@ export const LIVE_IPC = Object.freeze({
  *   expiry from expiresAt alone.
  * @property {boolean} killSwitch        true = disabled remotely (§4.5)
  * @property {number} [engineGeneration] +1 each time the engine process ends; the page re-attaches when it grows
+ * @property {ReplayStatus} [replay]     feature 4: the replay slot's download; absent until a loadReplay
+ *
+ * @typedef {object} ReplayStatus
+ * @property {'downloading' | 'ready' | 'error'} state
+ * @property {string} sessionKey
+ * @property {string} [name]              e.g. 'Singapore Grand Prix · Sprint' (when known)
+ * @property {number} progress            0..1 (topic files done / files; 1 when ready)
+ * @property {number} [bytes]             downloading: body bytes so far; ready: gzip bytes stored
+ * @property {number} [lines]             ready: lines in the slot
+ * @property {string} [error]             error: short code (as loadReplay's)
+ *
+ * Archive listing (listArchive):
+ * @typedef {{ name: string, type: string, path: string, sessionKey: string,
+ *   startsAt?: number, endsAt?: number }} ArchiveSession
+ *   type = F1's `Type` ('Practice' | 'Qualifying' | 'Race'; sprints are 'Race' / 'Qualifying'
+ *   with name 'Sprint' / 'Sprint Qualifying' / 'Sprint Shootout'); startsAt / endsAt = UTC ms
+ * @typedef {{ name: string, officialName?: string, location: string, country?: string,
+ *   number?: number, sessions: ArchiveSession[] }} ArchiveMeeting
  *
  * @typedef {{ ok: true } & Record<string, unknown> | { ok: false, error: string }} Envelope
  *   setEnabled may resolve { ok: true, signingIn: true } (switch on, sign-in window opened)
+ *
+ * Optional preload methods added in app 0.3.1 (the page feature-detects each one;
+ * LIVE_PROTOCOL stays 1):
+ *   listArchive(year, { refresh }?), loadReplay(ref)  feature 4, channels above
+ *   getNotifySettings(), setNotifySettings(patch)  feature 13, channels above
+ *   popout(id, options?)                           feature 10, POPOUT_CHANNEL in ./popout.mjs:
+ *     (id: string, options?: { alwaysOnTop?: boolean, background?: boolean, lang?: string }) →
+ *     { ok: true, alwaysOnTop: boolean, overlay?: true, background?: boolean } |
+ *     { ok: false, error: 'invalid-panel' | 'invalid-input' | 'too-many-windows' | 'untrusted' | 'internal' }
+ *     (overlay / background: the see-through track-map and circle windows only, Q3 A)
  *
  * Batch event payload (main → page, LIVE_IPC.EVENT_BATCH):
  * @typedef {{ attachId: string, seq: number, replay: boolean, replayDone?: boolean, lines: string[] }} LiveBatch
@@ -138,18 +199,23 @@ export const ENGINE_MSG = Object.freeze({
   //   (the engine does not act on windowEndsAt today; main owns the window end, so an extended window needs no message)
   DISCONNECT: 'disconnect', // { reason: 'off' | 'window-ended' | 'kill-switch' | 'quit' | 'signed-out' }
   TOKEN: 'token', // { token: string | null }  answer to NEED_TOKEN / renewal
-  ATTACH: 'attach', // { id, attachId, sessionKey?: string }
+  ATTACH: 'attach', // { id, attachId, sessionKey?: string, replay?: true }  (replay = the replay slot, feature 4)
   DETACH: 'detach', // { attachId }
   RECORDINGS: 'recordings', // { id }
   DELETE_RECORDING: 'deleteRecording', // { id, sessionKey }
   FETCH_ARCHIVE: 'fetchArchive', // { id, sessionKey, token, sessionPath? }  → reply { ok, lines: number } | { ok:false, error:'not-yet'|'auth'|'network'|'unknown-session' }
   //   sessionPath (optional) = SessionInfo.Path, accepted only if sessionKeyFromPath(sessionPath) === sessionKey;
   //   without it the engine uses the recording's SessionInfo. Fetched once per session (LT-16).
+  LOAD_REPLAY: 'loadReplay', // { id, sessionPath, token, name? } → reply { ok, sessionKey, lines, bytes } | { ok:false, error }
+  //   downloads REPLAY_TOPICS into the replay slot (engine/replay.mjs); one at a time, a new
+  //   one aborts the running one ('superseded'); the held key answers at once (no request).
+  CANCEL_REPLAY: 'cancelReplay', // { reason?: string }  abort a running download; reason = its error code ('signed-out', 'kill-switch', 'timeout'; default 'cancelled')
   // engine → main
   STATUS: 'status', // { session: LiveStatus['session'] }
   NEED_TOKEN: 'needToken', // {}  before every (re)connect; main answers TOKEN
   BATCH: 'batch', // LiveBatch
   SESSION_STATUS: 'sessionStatus', // { sessionKey, status }  F1 SessionStatus.Status (window end, §4.1)
+  REPLAY_STATUS: 'replayStatus', // { replay: ReplayStatus }  (throttled: whole-percent steps)
   REPLY: 'reply' // { id, ok, ...data } | { id, ok: false, error }
 });
 
@@ -178,6 +244,9 @@ export const ENGINE_MSG = Object.freeze({
 export const ARCHIVE_TOPICS = Object.freeze([
   'SessionInfo',
   'SessionStatus',
+  // SessionData (StatusSeries: race start, lap-1 time) and
+  // ChampionshipPrediction (championship panel) since 0.3.1 / 0.1.1 (V2 m12)
+  'SessionData',
   'DriverList',
   'LapCount',
   'TrackStatus',
@@ -192,9 +261,31 @@ export const ARCHIVE_TOPICS = Object.freeze([
   'PitStopSeries',
   'PitLaneTimeCollection',
   'ExtrapolatedClock',
+  'ChampionshipPrediction',
   'Heartbeat'
 ]);
 export const ARCHIVE_BASE_URL = `https://${F1_LIVETIMING_HOST}/static/`;
+
+/**
+ * Topic files a replay download fetches (feature 4): the LT-16 list plus what
+ * the live panels' snapshot reads (src/lib/live-timing/panels/contract.ts
+ * SNAPSHOT_TOPICS) and the other series F1 archives. Optional topics that
+ * 403 / 404 (a free account's `.z`, a topic a session lacks) are skipped.
+ * (SessionData and ChampionshipPrediction come with ARCHIVE_TOPICS since
+ * 0.3.1; the extension's copy in extension/src/background/archive.ts must
+ * match it, parity test.)
+ */
+export const REPLAY_TOPICS = Object.freeze([
+  ...ARCHIVE_TOPICS,
+  'TopThree',
+  'WeatherDataSeries',
+  'LapSeries',
+  'TyreStintSeries',
+  'DriverRaceInfo',
+  'RcmSeries',
+  'PitStop',
+  'TlaRcm'
+]);
 
 /** Session key from SessionInfo.Path ("2026/2026-12-06_Abu_Dhabi_Grand_Prix/2026-12-06_Race/"). */
 export function sessionKeyFromPath(path) {

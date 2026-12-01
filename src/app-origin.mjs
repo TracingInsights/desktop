@@ -35,3 +35,23 @@ export function isAppOrigin(origin, appOrigin) {
     ? appOrigin.includes(origin)
     : origin === appOrigin;
 }
+
+/**
+ * The URL a trusted window (the main window) loads for an app `path`: the
+ * path resolved against `appUrl` when the result is still the app, otherwise
+ * `appUrl` itself. A protocol-relative path such as `//evil.example/x`
+ * resolves to another origin, so it never leaves the app.
+ * @param {string} path
+ * @param {string} appUrl
+ * @param {string | readonly string[]} appOrigin one origin or `appOriginsFor`'s list
+ * @returns {string}
+ */
+export function appPathUrl(path, appUrl, appOrigin) {
+  let target;
+  try {
+    target = new URL(path, appUrl);
+  } catch {
+    return appUrl;
+  }
+  return isAppOrigin(target.origin, appOrigin) ? target.href : appUrl;
+}

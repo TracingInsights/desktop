@@ -80,6 +80,14 @@ import { createNotifier } from './pets/notify.mjs';
 import { createSchedule, upcomingLiveSessions } from './pets/schedule.mjs';
 import { createCachedSessions, createLiveService } from './live/index.mjs';
 import { createLiveIpc } from './live/ipc.mjs';
+import { notifyMenuItem } from './live/session-notify.mjs';
+import {
+  createPopoutManager,
+  popoutIdFromUrl,
+  registerPopoutIpc,
+  setupsMenuItem
+} from './live/popout.mjs';
+import { createSetupPrompt } from './live/setup-prompt.mjs';
 import { attachZoomKeys } from './zoom-keys.mjs';
 import { selfUpdateSupport } from './update-support.mjs';
 import updaterPkg from 'electron-updater';
@@ -125,6 +133,10 @@ let pets = null;
 let live = null;
 /** The schedule for live timing when the pets runtime (which fetches it) failed. */
 let liveSchedule = null;
+/** Live pop-out panel windows (live/popout.mjs), built with `live`. */
+let popouts = null;
+/** The "Save window setup" name prompt (live/setup-prompt.mjs), on first use. */
+let setupPrompt = null;
 
 // ---------------------------------------------------------------------------
 // Harness wiring
@@ -298,6 +310,13 @@ function createWindow(path) {
   attachZoomKeys(mainWindow.webContents);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    // Live pop-out panels (`/live/panel/<id>`) open through the pop-out
+    // manager — trusted for live IPC, one per panel — never as a raw child.
+    const panel = popouts ? popoutIdFromUrl(url, APP_ORIGINS) : null;
+    if (panel) {
+      popouts.open(panel);
+      return { action: 'deny' };
+    }
     if (sameAppOrigin(url)) {
       return { action: 'allow' };
     }
@@ -405,6 +424,9 @@ function cancelInstallWhenDownloaded() {
 
 /** Restart into the downloaded update — a running native pet exits first. */
 function installUpdate() {
+  // quitAndInstall closes every window before `before-quit`: keep the live
+  // pop-outs in their restore list for the updated app.
+  popouts?.markQuitting();
   const petGone = pets?.prepareForUpdate() ?? null;
   if (!petGone) {
     autoUpdater.quitAndInstall();
@@ -530,6 +552,125 @@ function checkForUpdates(manual = false) {
 // Menu
 // ---------------------------------------------------------------------------
 
+/**
+ * NTF: "Session start notifications" ▸ (live/session-notify.mjs). Empty
+ * when live timing failed to build.
+ */
+function sessionNotifyMenu() {
+  const service = live?.service;
+  if (!service?.notifySettings) return [];
+  let settings;
+  try {
+    settings = service.notifySettings();
+  } catch {
+    return [];
+  }
+  return [
+    notifyMenuItem(settings, {
+      appNotifications:
+        readSettingsSync(app.getPath('userData')).notifications !== false,
+      onChange: (patch) => {
+        void service
+          .setNotifySettings(patch)
+          .catch(() => {})
+          .finally(() => buildMenu());
+      }
+    })
+  ];
+}
+
+/**
+ * DSK (Q13 B): "Pop-out window setups" ▸ — save the open pop-outs under a
+ * name, open or delete a saved setup (live/popout.mjs). Empty without the
+ * pop-out manager.
+ */
+function popoutSetupsMenu() {
+  if (!popouts) return [];
+  let setups;
+  let openIds;
+  try {
+    setups = popouts.setups();
+    openIds = popouts.openIds();
+  } catch {
+    return [];
+  }
+  return [
+    setupsMenuItem({
+      setups,
+      openIds,
+      onSaveNew: () => void saveSetupFromMenu(),
+      onReplace: (name) => {
+        const result = popouts?.saveSetup(name);
+        if (result && !result.ok) {
+          console.warn('[live] could not save the setup:', result.error);
+        }
+        buildMenu();
+      },
+      onOpen: (name) => {
+        const result = popouts?.openSetup(name);
+        if (result && !result.ok) {
+          console.warn('[live] could not open the setup:', result.error);
+        }
+        buildMenu();
+      },
+      onDelete: (name) => void deleteSetupFromMenu(name)
+    })
+  ];
+}
+
+/** "New setup…": ask for a name (setup-prompt.mjs), then save. */
+async function saveSetupFromMenu() {
+  if (!popouts) return;
+  try {
+    setupPrompt ??= createSetupPrompt({
+      BrowserWindow,
+      ...(process.platform !== 'darwin' &&
+      existsSync(join(__dirname, 'app-icon.png'))
+        ? { iconPath: join(__dirname, 'app-icon.png') }
+        : {})
+    });
+    const name = await setupPrompt.ask({
+      suggestion: popouts.suggestSetupName(),
+      names: popouts.setups().map((s) => s.name),
+      // The main window when it shows, never a (frameless, transparent)
+      // pop-out the global menu happened to be used from; the prompt is
+      // also kept on top, so a keep-on-top pop-out cannot cover it.
+      parent:
+        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible?.()
+          ? mainWindow
+          : null
+    });
+    if (name && popouts) {
+      const result = popouts.saveSetup(name);
+      if (!result.ok) {
+        console.warn('[live] could not save the setup:', result.error);
+      }
+    }
+  } catch (error) {
+    console.warn('[live] setup prompt failed:', error);
+  }
+  buildMenu();
+}
+
+/** "Delete setup ▸ <name>": confirm, then delete. */
+async function deleteSetupFromMenu(name) {
+  if (!popouts) return;
+  try {
+    const { response } = await dialog.showMessageBox({
+      type: 'question',
+      buttons: ['Delete', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      message: `Delete the window setup “${name}”?`,
+      detail: 'The windows that are open now stay open.'
+    });
+    if (response === 0) popouts?.deleteSetup(name);
+  } catch (error) {
+    console.warn('[live] could not delete the setup:', error);
+  }
+  buildMenu();
+}
+
 function buildMenu() {
   const template = [
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
@@ -538,6 +679,10 @@ function buildMenu() {
       submenu: [
         { label: 'Open TracingInsights', click: () => focusMainWindow() },
         { label: 'Live timing…', click: () => focusMainWindow('/') },
+        // DSK (Q13 B): named pop-out window setups
+        ...popoutSetupsMenu(),
+        // NTF (feature 13): session-start notifications
+        ...sessionNotifyMenu(),
         { label: 'Pets…', click: () => focusMainWindow('/settings/pets') },
         { type: 'separator' },
         {
@@ -707,10 +852,19 @@ if (!gotLock) {
     }
     // Live timing runs with or without a window (it records from the tray).
     live ??= buildLive();
+    // Live pop-outs open at the last quit come back with the main window
+    // (only with the live switch on: without it they have nothing to show).
+    if (!hidden && live?.service.status?.()?.enabled === true) {
+      popouts?.restore();
+    }
     setupAutoUpdater();
   });
 
-  app.on('before-quit', (event) => pets?.beforeQuit(event));
+  app.on('before-quit', (event) => {
+    // Windows the quit closes stay in the pop-out list for the next start.
+    popouts?.markQuitting();
+    pets?.beforeQuit(event);
+  });
 
   // Live timing: DISCONNECT the engine and stop it (the recorder flushes
   // what it can; a session left open is gzipped at the next engine start).
@@ -741,7 +895,8 @@ function onAllWindowsClosed() {
 
 /**
  * Live timing (docs/LIVE_TIMING_PLAN.md §4): the service and the
- * `liveTiming:*` IPC, trusted from the main window only. The scheduler reads
+ * `liveTiming:*` IPC, trusted from the main window and the live pop-out
+ * windows (live/popout.mjs) only. The scheduler reads
  * the schedule the pets runtime already fetches (no second request); without
  * a pets runtime this starts its own copy of the same fetch. Null if it
  * failed — the app itself must still open.
@@ -783,18 +938,68 @@ function buildLive() {
       getNotificationSettings: () => readSettingsSync(userDataDir),
       log: console
     });
+    // Live pop-out panels (desktop 0.3.1): app windows on
+    // `/live/panel/<id>` with the main preload; each attaches on its own.
+    try {
+      popouts = createPopoutManager({
+        BrowserWindow,
+        screen,
+        appUrl: APP_URL,
+        appOrigin: APP_ORIGINS,
+        preloadPath: WINDOW_WEB_PREFERENCES.preload,
+        userDataDir,
+        fs: nodeFs,
+        join,
+        openMain: (path) => focusMainWindow(path),
+        openOutside,
+        platform: process.platform,
+        // DSK (Q13 B): "Save current windows as" follows the open windows.
+        onCreated: () => queueMicrotask(() => buildMenu()),
+        onClosed: () => queueMicrotask(() => buildMenu()),
+        ...(process.platform !== 'darwin' &&
+        existsSync(join(__dirname, 'app-icon.png'))
+          ? { iconPath: join(__dirname, 'app-icon.png') }
+          : {})
+      });
+    } catch (error) {
+      console.error('[live] pop-out windows disabled:', error);
+      popouts = null;
+    }
+    // Trusted: the main window and the live pop-outs (same app-origin
+    // check). Never the ask window: it shows no live data.
+    const isTrustedLiveSender = (event) =>
+      isTrustedAppSender(event, {
+        mainWindow,
+        windows: popouts?.windows() ?? [],
+        appOrigin: APP_ORIGINS
+      });
     const ipc = createLiveIpc({
       ipcMain,
-      isTrustedSender: (event) =>
-        isTrustedAppSender(event, { mainWindow, appOrigin: APP_ORIGINS }),
+      isTrustedSender: isTrustedLiveSender,
       service,
-      getStatusTarget: () =>
-        mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null
+      // Status goes to every window that shows live data.
+      getStatusTarget: () => [
+        ...(mainWindow && !mainWindow.isDestroyed()
+          ? [mainWindow.webContents]
+          : []),
+        ...(popouts?.windows() ?? []).map((window) => window.webContents)
+      ]
     });
     ipc.register();
+    if (popouts) {
+      registerPopoutIpc({
+        ipcMain,
+        isTrustedSender: isTrustedLiveSender,
+        manager: popouts
+      });
+    }
     void service
       .start()
       .catch((error) => console.error('[live] could not start:', error));
+    // NTF: the menu's session-start checkboxes follow changes from the page.
+    service.onNotifySettings?.(() => buildMenu());
+    // The menu was built before the service existed: add the submenu now.
+    queueMicrotask(() => buildMenu());
     return { service, ipc };
   } catch (error) {
     console.error('[live] disabled:', error);
@@ -862,7 +1067,10 @@ function buildPets() {
       installArmed: () => installWhenDownloaded,
       // Live timing (LT-3): while its switch is on, Electron stays in the
       // tray to record instead of handing the pet over and quitting.
-      keepElectron: () => live?.service.keepsAppAlive?.() === true
+      // An open live pop-out is an app window too: no hand-off quit under it.
+      keepElectron: () =>
+        live?.service.keepsAppAlive?.() === true ||
+        (popouts?.windows().length ?? 0) > 0
     });
   } catch (error) {
     console.error('[pets] disabled:', error);

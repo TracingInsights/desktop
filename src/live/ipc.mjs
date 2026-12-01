@@ -4,8 +4,10 @@
  * DesktopLiveTiming in src/lib/live-timing/contract.ts.
  *
  * - Every handler first checks `isTrustedSender` (the app-origin document in
- *   the main window — `isTrustedAppSender` from ../ipc.mjs, wired in
- *   main.mjs). An untrusted sender gets `{ ok: false, error: 'untrusted' }`
+ *   the main window or a live pop-out window, ./popout.mjs —
+ *   `isTrustedAppSender` from ../ipc.mjs, wired in main.mjs). `getStatusTarget`
+ *   returns one webContents or a list (status goes to each). An untrusted
+ *   sender gets `{ ok: false, error: 'untrusted' }`
  *   and the service is never called.
  * - `status()` resolves a LiveStatus; every other method an envelope
  *   (`{ ok: true, … } | { ok: false, error }`), never a rejection.
@@ -18,6 +20,14 @@
  *   route change).
  */
 import { LIVE_IPC } from './contract.mjs';
+// RPE (feature 4): pure, Node-free (imports only ./contract.mjs)
+import {
+  isArchiveSessionPath,
+  isValidArchiveYear as isArchiveYear,
+  toArchiveListing
+} from './engine/archive-index.mjs';
+// NTF (feature 13): pure, import-free
+import { copyNotifyPatch, copyNotifyReply } from './session-notify.mjs';
 
 /** Session keys are directory names in the engine: same alphabet as sessionKeyFromPath. */
 export const SESSION_KEY_RE = /^[A-Za-z0-9_-]{1,160}$/;
@@ -128,6 +138,10 @@ export function toLiveBatch(batch) {
  *   deleteRecording: (sessionKey: string) => Promise<object>,
  *   fetchArchive: (sessionKey: string) => Promise<any>,
  *   radioClip: (sessionKey: string, clipPath: string) => Promise<any>,
+ *   listArchive: (year: number, options?: { refresh?: boolean }) => Promise<any>,
+ *   loadReplay: (ref: string) => Promise<any>,
+ *   getNotifySettings?: () => Promise<any>,
+ *   setNotifySettings?: (patch: object) => Promise<any>,
  *   onStatus: (callback: (status: object) => void) => () => void
  * }} LiveServiceApi
  */
@@ -259,8 +273,13 @@ export function createLiveIpc({
         const sender = event.sender;
         watch(sender);
         const generation = generationOf(sender);
+        // RPE: `replay: true` attaches the replay slot (feature 4)
+        const replay = input?.replay === true;
         const result = await service.attach(
-          sessionKey ? { sessionKey } : {},
+          {
+            ...(sessionKey ? { sessionKey } : {}),
+            ...(replay ? { replay: true } : {})
+          },
           (batch) => send(sender, LIVE_IPC.EVENT_BATCH, toLiveBatch(batch))
         );
         if (result?.ok !== true || typeof result.attachId !== 'string') {
@@ -352,9 +371,64 @@ export function createLiveIpc({
         return { ok: true, mime: result.mime, bytes };
       });
 
-      unsubscribeStatus = service.onStatus((status) =>
-        send(getStatusTarget(), LIVE_IPC.EVENT_STATUS, status)
+      // --- RPE (feature 4): replay any past session ---------------------
+      // The listing is copied field by field (toArchiveListing); loadReplay
+      // takes a session key or a SessionInfo.Path, nothing else, and answers
+      // counts only. The token never crosses (main holds it).
+      // V4 m-C: the optional second argument is read as `{ refresh: true }`
+      // or nothing (untrusted renderer input; 0.3.0 pages never send it).
+      handle(LIVE_IPC.LIST_ARCHIVE, async (_event, year, options) => {
+        if (!isArchiveYear(year)) return fail('invalid-year');
+        const refresh =
+          typeof options === 'object' &&
+          options !== null &&
+          options.refresh === true;
+        const result = await (refresh
+          ? service.listArchive(year, { refresh: true })
+          : service.listArchive(year));
+        if (result?.ok !== true)
+          return fail(errorCode(result?.error, 'failed'));
+        const listing = toArchiveListing(result);
+        return listing ? { ok: true, ...listing } : fail('invalid-index');
+      });
+
+      handle(LIVE_IPC.LOAD_REPLAY, async (_event, ref) => {
+        if (!isSessionKey(ref) && !isArchiveSessionPath(ref))
+          return fail('invalid-session');
+        const result = await service.loadReplay(ref);
+        if (result?.ok !== true)
+          return fail(errorCode(result?.error, 'failed'));
+        const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+        return {
+          ok: true,
+          sessionKey: isSessionKey(result.sessionKey) ? result.sessionKey : '',
+          lines: count(result.lines),
+          bytes: count(result.bytes)
+        };
+      });
+      // --- end RPE --------------------------------------------------------
+
+      // --- NTF (feature 13): session-start notification settings ---------
+      // Booleans only cross (copyNotifyPatch / copyNotifyReply rebuild both
+      // sides field by field); no schedule or live data.
+      handle(LIVE_IPC.GET_NOTIFY_SETTINGS, async () =>
+        copyNotifyReply(await service.getNotifySettings?.())
       );
+
+      handle(LIVE_IPC.SET_NOTIFY_SETTINGS, async (_event, patch) => {
+        const clean = copyNotifyPatch(patch);
+        if (!clean) return fail('invalid-settings');
+        return copyNotifyReply(await service.setNotifySettings?.(clean));
+      });
+      // --- end NTF --------------------------------------------------------
+
+      // One target (the main window) or several (+ live pop-out windows).
+      unsubscribeStatus = service.onStatus((status) => {
+        const target = getStatusTarget();
+        for (const sender of Array.isArray(target) ? target : [target]) {
+          send(sender, LIVE_IPC.EVENT_STATUS, status);
+        }
+      });
     },
 
     detachSender,

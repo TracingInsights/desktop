@@ -277,7 +277,10 @@ describe('F1 host (fake transport)', () => {
     expect(opt.method).toBe('OPTIONS');
     expect(opt.headers.authorization).toBeUndefined();
     expect(post.method).toBe('POST');
-    expect(post.url).toBe(`${F1_URL}/negotiate?negotiateVersion=1`);
+    // token also in the negotiate query, as MultiViewer's hub URL sends it (1 Dec review J2)
+    expect(post.url).toBe(
+      `${F1_URL}/negotiate?negotiateVersion=1&authToken=${encodeURIComponent(`${JWT}1`)}`
+    );
     expect(post.headers.authorization).toBe(`Bearer ${JWT}1`);
     expect(post.headers.cookie).toBe('AWSALB=lb1; AWSALBCORS=lb2');
     expect(post.headers['user-agent']).toBe('TestUA/1.0');

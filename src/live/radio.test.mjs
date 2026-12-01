@@ -82,6 +82,18 @@ describe('paths', () => {
     expect(clipUrl(PATH, '../x.mp3')).toBeNull();
   });
 
+  test('clipUrl accepts a São Paulo session and percent-encodes it (V3 M1)', () => {
+    const sao = '2026/2026-11-08_São_Paulo_Grand_Prix/2026-11-08_Race/';
+    expect(clipUrl(sao, CLIP)).toBe(
+      `https://livetiming.formula1.com/static/2026/2026-11-08_S%C3%A3o_Paulo_Grand_Prix/2026-11-08_Race/${CLIP}`
+    );
+    const mex = '2026/2026-11-01_Mexico_City_Grand_Prix/2026-11-01_Race/';
+    expect(clipUrl(mex, CLIP)).toBe(
+      `https://livetiming.formula1.com/static/${mex}${CLIP}`
+    );
+    expect(clipUrl('2026/São Paulo/x/', CLIP)).toBeNull();
+  });
+
   test('the MIME type follows the extension', () => {
     expect(clipMime('TeamRadio/a.mp3')).toBe('audio/mpeg');
     expect(clipMime('TeamRadio/a.m4a')).toBe('audio/mp4');
