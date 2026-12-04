@@ -51,6 +51,24 @@ describe('tray menu', () => {
     ]);
   });
 
+  test('no Launch at login where the app cannot register one (Store copy)', () => {
+    const { actions } = actionsLog();
+    expect(
+      labels(
+        buildTrayMenuTemplate(state({ launchAtLoginAvailable: false }), actions)
+      )
+    ).toEqual([
+      'Open TracingInsights',
+      'Live timing…',
+      '—',
+      'Hide pet',
+      'Choose pet…',
+      'Quiet',
+      '—',
+      'Quit TracingInsights'
+    ]);
+  });
+
   test('a downloaded update adds Restart to update on top', () => {
     const { log, actions } = actionsLog();
     const template = buildTrayMenuTemplate(state({ updateReady: '0.2.1' }), {

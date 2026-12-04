@@ -30,7 +30,8 @@ function setup({
   env = {},
   isPackaged = true,
   extra = {},
-  loginTarget = undefined
+  loginTarget = undefined,
+  windowsStore = undefined
 } = {}) {
   const log = [];
   let current = {
@@ -75,6 +76,7 @@ function setup({
     notify: (n) => log.push(['notify', n.title]),
     ensureTray: () => log.push(['tray']),
     loginTarget,
+    windowsStore,
     fs: {
       mkdirSync: (p) => log.push(['mkdir', p]),
       writeFileSync: (p, text) => files.set(p, text),
@@ -205,6 +207,17 @@ describe('launch at login', () => {
     const mac = setup({ platform: 'darwin' });
     mac.lifecycle.applyLaunchAtLogin(false);
     expect(mac.log).toEqual([['login', { openAtLogin: false }]]);
+  });
+
+  test('Microsoft Store copy: no Run-key login item (MSIX virtualizes it)', () => {
+    const store = setup({
+      platform: 'win32',
+      windowsStore: true,
+      loginTarget: () => ({ execPath: 'C:/ti-pet.exe', args: ['--login'] })
+    });
+    store.lifecycle.applyLaunchAtLogin(true);
+    store.lifecycle.applyLaunchAtLogin(false);
+    expect(store.log).toEqual([]);
   });
 
   test('Linux writes and removes the autostart entry (AppImage path)', () => {

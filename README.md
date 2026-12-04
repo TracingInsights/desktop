@@ -316,6 +316,10 @@ Ship a desktop update like this:
    (`src/update-support.mjs`: portable exe, tar.gz, Flatpak) and offers
    "Download the Latest Version…" instead.
 
+   The same tag also runs the public repo's **Microsoft Store packages**
+   workflow (`release-template/desktop-store.yml`, see "Microsoft Store"
+   below). Its files are a workflow artifact, never a release asset.
+
 4. Refresh the site's download page snapshot from the repo root:
    `bun run fetch:desktop-release --write` (sizes + which files exist; the
    page also refreshes from the GitHub API in the browser).
@@ -346,6 +350,34 @@ _TracingInsights → Check for Updates…_. Updates download in the background
 offer "Restart to update", and otherwise it installs on quit. Dev runs
 (`bun run start`) never check — only packaged builds do.
 
+### Microsoft Store
+
+The Store copy is the same app packaged as MSIX (electron-builder's `appx`
+target, `appx` in `electron-builder.yml`; owner decision 4 Dec 2026). Partner
+Center: Apps and games → **TracingInsights** (individual account, "MSIX or
+PWA app"). The identity values in `electron-builder.yml` come from Product
+management → Product identity (the publisher is checked: it hashes to the
+`_ed0m3cp32p62e` suffix of the package family name shown there).
+
+- **Build**: every `vX.Y.Z` tag runs `desktop-store.yml` on a Windows runner
+  (`bun run dist:store` → `TracingInsights-store-x64.appx` +
+  `TracingInsights-store-arm64.appx`). Download the artifact from the run's
+  summary page. To try the packaging without a release:
+  `bun run publish:release -- --sync-only` (pushes the sources, no tag), then
+  Actions → "Microsoft Store packages" → Run workflow.
+- **Version**: the Store takes no version whose first part is 0 (`0.3.2`
+  becomes `0.3.2.0`, which Partner Center rejects; the workflow warns), and
+  every submission needs a higher version than the last one.
+- **Submit**: Partner Center → TracingInsights → Start update (first time:
+  Start submission) → Packages → upload both `.appx` files → Submit. The
+  Store signs them. Certification can take up to three business days.
+- **In the package** (`process.windowsStore`): no electron-updater (the
+  Store updates the app; the menu item opens the Store's updates page), and
+  no "Launch at login" (MSIX virtualizes the Run key, so the item would never
+  run: `src/pets/lifecycle.mjs`, `src/pets/tray.mjs`).
+- **Tiles**: `build/appx/` from `bun run icons` (committed; the release
+  workflow's icon check covers them).
+
 ### Signing requirements
 
 | Platform | Auto-update requires             | Without signing                                                                  |
@@ -374,7 +406,8 @@ drifted (same contract as the stats manifest checks).
 - Release pipeline: `scripts/publish-release.mjs` mirrors `desktop/` to the
   public `TracingInsights/desktop` repo and tags `vX.Y.Z`; the
   workflow template `release-template/desktop-release.yml` becomes that
-  repo's build-and-publish workflow. Download URLs for the site live in
+  repo's build-and-publish workflow, and `release-template/desktop-store.yml`
+  its Microsoft Store package workflow. Download URLs for the site live in
   `src/lib/desktop-downloads/catalog.ts` (`/download`) and
   `src/lib/ai/desktop-bridge.ts` (`DESKTOP_DOWNLOAD_LINKS`, one per OS).
 - Harness client: `src/lib/ai/desktop-harness.ts` (typed IPC helpers +

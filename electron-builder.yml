@@ -4,6 +4,8 @@
 #   bun run pack              # unpacked build in release/ (fast, for testing)
 #   bun run dist:mac          # dmg (arm64, x64, universal) + zip (arm64, x64)
 #   bun run dist:win          # nsis installer + portable exe (x64, arm64)
+#   bun run dist:store        # Microsoft Store packages (appx, x64 + arm64;
+#                             # Windows only — see `appx` below)
 #   bun run dist:linux        # AppImage + deb + rpm + tar.gz via
 #                             # scripts/linux-release.mjs (one run per
 #                             # package type; --arch arm64, --skip rpm)
@@ -164,6 +166,28 @@ nsis:
   # latest.yml and electron-updater picks the one named for process.arch.
   buildUniversalInstaller: false
   artifactName: ${productName}-win-${arch}.${ext}
+# Microsoft Store package (MSIX/appx). Not in win.target: `bun run dist:store`
+# builds it on its own (Windows only: makeappx / makepri), and the public
+# repo's desktop-store.yml workflow keeps the files as an Actions artifact —
+# never a release asset (the Store signs the package; unsigned, it does not
+# install by double-click). Upload them in Partner Center (desktop/README.md
+# → "Microsoft Store"). The identity values come from Partner Center →
+# TracingInsights → Product identity and must match it exactly. The Store
+# takes no version that starts with 0 (0.3.2 → 0.3.2.0 is rejected) and the
+# fourth part must stay 0, so leave setBuildNumber off. In the package
+# `process.windowsStore` is true: no electron-updater (src/update-support.mjs)
+# and no Run-key launch at login (src/pets/lifecycle.mjs; MSIX virtualizes
+# it). Tiles: build/appx/ (scripts/generate-icons.mjs).
+appx:
+  identityName: TracingInsights.TracingInsights
+  publisher: 'CN=9F422DCC-9151-45EF-9FCA-502BBD1DF09E'
+  publisherDisplayName: TracingInsights
+  # The reserved Store name (Partner Center → Product management).
+  displayName: TracingInsights
+  applicationId: TracingInsights
+  # The logo's own green (build/appx tiles, LOGO_GREEN in generate-icons.mjs).
+  backgroundColor: '#00ff01'
+  artifactName: ${productName}-store-${arch}.${ext}
 # Portable exe: runs without installing, never self-updates (PortableTarget
 # writes no update info; src/update-support.mjs turns the updater off when
 # PORTABLE_EXECUTABLE_DIR is set).

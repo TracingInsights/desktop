@@ -1,6 +1,6 @@
 {
   "name": "tif1ai-desktop",
-  "version": "0.3.1",
+  "version": "1.0.0",
   "private": true,
   "description": "F1 statistics, telemetry, race ratings and an AI chat about Formula 1 history, from TracingInsights. Runs your own models through your computer.",
   "desktopName": "tif1ai-desktop.desktop",
@@ -19,6 +19,7 @@
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
     "dist:win": "electron-builder --win",
+    "dist:store": "electron-builder --win appx --x64 --arm64 --publish never",
     "dist:linux": "bun run scripts/linux-release.mjs",
     "publish:release": "bun run scripts/publish-release.mjs",
     "test": "bun test",

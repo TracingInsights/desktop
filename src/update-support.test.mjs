@@ -32,6 +32,19 @@ describe('selfUpdateSupport', () => {
     ).toBe(false);
   });
 
+  test('Microsoft Store (MSIX) copies never update; the Store does it', () => {
+    expect(
+      selfUpdateSupport({
+        isPackaged: true,
+        platform: 'win32',
+        windowsStore: true,
+        env: {},
+        resourcesPath: 'C:/Program Files/WindowsApps/x/resources',
+        exists: none
+      })
+    ).toBe(false);
+  });
+
   test('macOS updates', () => {
     expect(
       selfUpdateSupport({

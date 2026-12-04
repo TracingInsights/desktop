@@ -9,6 +9,12 @@
  *                    Flatpak, which drops icons larger than 512 px)
  *   src/app-icon.png — 256 px window icon packaged with the app (Linux and
  *                    Windows windows / taskbars; build/ is not in the asar)
+ *   build/appx/*.png — Microsoft Store (MSIX) tiles, read by electron-builder's
+ *                    appx target (electron-builder.yml → appx). Every base
+ *                    name must exist: a missing one silently ships
+ *                    electron-builder's sample art. The `.scale-200` /
+ *                    `.targetsize-N` names make it run makepri (resources.pri).
+ *                    The wide tile is the logo centred on its own green.
  *
  * Pipeline: the 400×400 logo PNG is embedded as a data URL in a tiny SVG
  * wrapper, resvg-wasm renders it → 1024 PNG; png2icons converts the PNG to
@@ -39,6 +45,29 @@ const LINUX_SIZES = [16, 32, 48, 64, 128, 256, 512];
 const ICONS_DIR = join(BUILD_DIR, 'icons');
 const APP_ICON = join(DESKTOP_DIR, 'src', 'app-icon.png');
 const APP_ICON_SIZE = 256;
+const APPX_DIR = join(BUILD_DIR, 'appx');
+// The logo's own background (assets/icon.png edge pixels), so the wide
+// tile's side bands match it. electron-builder.yml appx.backgroundColor too.
+const LOGO_GREEN = '#00ff01';
+/**
+ * Store tiles: [file, width, height]. Base names at 100 % scale, plus 200 %
+ * and the Square44x44Logo target sizes (taskbar, Start, Alt+Tab).
+ */
+const APPX_TILES = [
+  ['StoreLogo.png', 50, 50],
+  ['StoreLogo.scale-200.png', 100, 100],
+  ['Square44x44Logo.png', 44, 44],
+  ['Square44x44Logo.scale-200.png', 88, 88],
+  ['Square44x44Logo.targetsize-16.png', 16, 16],
+  ['Square44x44Logo.targetsize-24.png', 24, 24],
+  ['Square44x44Logo.targetsize-32.png', 32, 32],
+  ['Square44x44Logo.targetsize-48.png', 48, 48],
+  ['Square44x44Logo.targetsize-256.png', 256, 256],
+  ['Square150x150Logo.png', 150, 150],
+  ['Square150x150Logo.scale-200.png', 300, 300],
+  ['Wide310x150Logo.png', 310, 150],
+  ['Wide310x150Logo.scale-200.png', 620, 300]
+];
 
 // ---------------------------------------------------------------------------
 // resvg-wasm init (same pattern as src/lib/og/generate.ts)
@@ -341,5 +370,34 @@ console.log(`  wrote build/icons/ (${LINUX_SIZES.join(', ')} px)`);
 const appIcon = renderPng(svgAt(APP_ICON_SIZE), APP_ICON_SIZE);
 writeFileSync(APP_ICON, appIcon);
 console.log(`  wrote src/app-icon.png (${APP_ICON_SIZE} px)`);
+
+// Microsoft Store tiles: the logo at full height, centred on its own green
+// when the tile is wider than it is tall.
+const tileSvg = (width, height) => {
+  const x = (width - height) / 2;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${height}" fill="${LOGO_GREEN}"/><image href="data:image/png;base64,${logo.toString('base64')}" x="${x}" y="0" width="${height}" height="${height}"/></svg>`;
+};
+rmSync(APPX_DIR, { recursive: true, force: true });
+mkdirSync(APPX_DIR, { recursive: true });
+for (const [file, width, height] of APPX_TILES) {
+  const out = renderPng(tileSvg(width, height), width);
+  const check = decodePng(out);
+  const centre = samplePixel(
+    check,
+    Math.floor(width / 2),
+    Math.floor(height / 2)
+  );
+  if (
+    check.width !== width ||
+    check.height !== height ||
+    !isNearGreen(samplePixel(check, 0, 0)) ||
+    !isNearGreen(samplePixel(check, width - 1, height - 1)) ||
+    centre.a !== 255
+  ) {
+    throw new Error(`build/appx/${file} failed its check`);
+  }
+  writeFileSync(join(APPX_DIR, file), out);
+}
+console.log(`  wrote build/appx/ (${APPX_TILES.length} Store tiles)`);
 
 console.log('\nAll icon checks passed.');

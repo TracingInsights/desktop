@@ -1,0 +1,93 @@
+# Microsoft Store packages — TEMPLATE FOR THE PUBLIC RELEASES REPO.
+#
+# `desktop/scripts/publish-release.mjs` installs this file as
+# `.github/workflows/desktop-store.yml` in TracingInsights/desktop, beside
+# desktop-release.yml (see that file's header for why builds run there).
+#
+# Builds TracingInsights-store-x64.appx and TracingInsights-store-arm64.appx
+# with electron-builder's appx target (`bun run dist:store`; the identity
+# values are `appx` in electron-builder.yml) and keeps them as a workflow
+# ARTIFACT, never a release asset: the Store signs the package, and an
+# unsigned appx does not install by double-click. Upload both files in
+# Partner Center (desktop/README.md → "Microsoft Store").
+#
+# Runs on every vX.Y.Z tag, independent of desktop-release.yml (a failure
+# here never holds the GitHub release), and by hand (Actions → "Microsoft
+# Store packages" → Run workflow) to try the packaging without a release:
+# `bun run publish:release -- --sync-only` pushes the sources without a tag.
+
+name: Microsoft Store packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-store-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appx:
+    name: Build the Store packages (x64, arm64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # Same as desktop-release.yml: Windows runners sometimes cannot create
+      # hard links for electron-builder (EPERM).
+      USE_HARD_LINKS: 'false'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Cache Bun install
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: desktop-bun-install-${{ hashFiles('bun.lock') }}
+          restore-keys: desktop-bun-install-
+
+      - name: Install desktop dependencies
+        run: bun install --frozen-lockfile
+
+      # The Store rejects a package version whose first part is 0
+      # (0.3.2 → 0.3.2.0). Warn rather than fail, so the packaging can still
+      # be tried by hand before the app reaches 1.0.0.
+      - name: Check the version the Store will see
+        shell: bash
+        run: |
+          version="$(bun -e 'console.log(require("./package.json").version)')"
+          case "$version" in
+            0.*) echo "::warning::package.json version $version becomes $version.0, which Partner Center rejects (the first part cannot be 0). Bump desktop/package.json to 1.0.0 or later before uploading." ;;
+            *) echo "Store package version: $version.0" ;;
+          esac
+
+      # Same pinned, hash-checked binary as the Windows installers (x64 only;
+      # the arm64 package runs the Electron pet, as the arm64 installer does).
+      - name: Fetch the pinned native pet
+        shell: bash
+        run: bun run scripts/fetch-native-pet.mjs --write --target win32-x64
+
+      # No signing secrets in this workflow on purpose: the Store signs the
+      # package, and a certificate whose subject is not appx.publisher would
+      # fail the build.
+      - name: Build the appx packages
+        shell: bash
+        run: bun run dist:store
+
+      - name: Keep the packages as a workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: TracingInsights-store-${{ github.ref_name }}
+          path: release/*.appx
+          if-no-files-found: error
+          retention-days: 30

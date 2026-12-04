@@ -26,6 +26,8 @@
 #      The names the site links are listed in desktop/electron-builder.yml;
 #      the pre-0.2.4 names TracingInsights-mac.dmg / TracingInsights-win.exe
 #      are re-uploaded as copies so old links keep working.
+#   4. The same tag runs desktop-store.yml (the Microsoft Store packages, a
+#      workflow artifact) on its own: it never holds this release.
 #
 # Code signing (optional but required for macOS auto-update) — set these as
 # secrets on the PUBLIC TracingInsights/desktop repo:

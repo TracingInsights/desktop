@@ -384,13 +384,22 @@ let hiddenForInstall = false;
 let allClosedHeld = false;
 let updaterSetUp = false;
 /**
+ * The Microsoft Store package (MSIX). Electron sets `process.windowsStore`
+ * there; the Store updates it, and it has no Run-key login item.
+ */
+const WINDOWS_STORE =
+  process.platform === 'win32' && process.windowsStore === true;
+/**
  * The portable Windows exe, the Linux .tar.gz and the Flatpak cannot update
  * in place (src/update-support.mjs): no updater, and the menu links the
- * download page instead of "Check for Updates…".
+ * download page instead of "Check for Updates…". The Store package has no
+ * updater either, and its menu opens the Store's updates page instead (a
+ * download from /download would install a second, non-Store copy).
  */
 const SELF_UPDATE = selfUpdateSupport({
   isPackaged: app.isPackaged,
   platform: process.platform,
+  windowsStore: WINDOWS_STORE,
   env: process.env,
   resourcesPath: process.resourcesPath,
   exists: existsSync
@@ -701,19 +710,33 @@ function buildMenu() {
                 enabled: app.isPackaged,
                 click: () => checkForUpdates(true)
               }
-            : {
-                label: 'Download the Latest Version…',
-                click: () => {
-                  void shell
-                    .openExternal(`${APP_URL}/download`)
-                    .catch((error) =>
-                      console.warn(
-                        '[shell] could not open external URL:',
-                        error
-                      )
-                    );
+            : WINDOWS_STORE
+              ? {
+                  label: 'Check for Updates in Microsoft Store…',
+                  click: () => {
+                    void shell
+                      .openExternal('ms-windows-store://downloadsandupdates')
+                      .catch((error) =>
+                        console.warn(
+                          '[shell] could not open the Microsoft Store:',
+                          error
+                        )
+                      );
+                  }
                 }
-              },
+              : {
+                  label: 'Download the Latest Version…',
+                  click: () => {
+                    void shell
+                      .openExternal(`${APP_URL}/download`)
+                      .catch((error) =>
+                        console.warn(
+                          '[shell] could not open external URL:',
+                          error
+                        )
+                      );
+                  }
+                },
         // Closing the window keeps the app in the tray, so Windows/Linux
         // need an explicit Quit here (macOS has it in the app menu).
         ...(process.platform === 'darwin'
@@ -1043,6 +1066,7 @@ function buildPets() {
       mainPreloadPath: WINDOW_WEB_PREFERENCES.preload,
       onAskWindowCreated: (window) => abortInferenceWith(window.webContents),
       platform: process.platform,
+      windowsStore: WINDOWS_STORE,
       env: process.env,
       argv: process.argv,
       execPath: process.execPath,

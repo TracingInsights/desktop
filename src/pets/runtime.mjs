@@ -98,6 +98,7 @@ const settle = (promise, ms) =>
  *   windowIconPath?: string,
  *   onAskWindowCreated?: (window: any) => void,
  *   platform: string,
+ *   windowsStore?: boolean,
  *   env: Record<string, string|undefined>,
  *   argv: readonly string[],
  *   execPath: string,
@@ -429,6 +430,7 @@ export function createPetsRuntime(options) {
       supported: support().supported,
       size: current.size,
       launchAtLogin: current.launchAtLogin,
+      launchAtLoginAvailable: !options.windowsStore,
       quietActive: Number.isFinite(quietMs) && quietMs > Date.now(),
       sessionQuietAvailable: controller.sessionQuietAvailable(),
       updateReady: updateReady?.version ?? null
@@ -501,6 +503,7 @@ export function createPetsRuntime(options) {
       window.loadURL(appPathUrl(path, appUrl, appOrigin)),
     notify: ({ title, body }) => notify({ title, body, silent: true }),
     ensureTray: () => tray.ensure(),
+    windowsStore: Boolean(options.windowsStore),
     loginTarget: () =>
       nativePet && renderer.kind() === 'native' && options.nativePetPath
         ? {

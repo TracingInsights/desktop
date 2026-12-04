@@ -34,6 +34,7 @@ export const CHOOSE_PET_PATH = '/settings/pets';
  *   supported: boolean,
  *   size: 's'|'m'|'l',
  *   launchAtLogin: boolean,
+ *   launchAtLoginAvailable?: boolean,
  *   quietActive: boolean,
  *   sessionQuietAvailable: boolean,
  *   updateReady?: string | null
@@ -134,17 +135,24 @@ export function buildTrayMenuTemplate(state, actions) {
     },
     { label: 'Quiet', submenu: quietItems(state, actions) },
     { type: 'separator' },
-    {
-      label: 'Launch at login',
-      type: 'checkbox',
-      checked: state.launchAtLogin,
-      click: (item) =>
-        actions.setLaunchAtLogin(
-          Boolean(item?.checked ?? !state.launchAtLogin)
-        ),
-      offline: { do: 'launch-at-login' }
-    },
-    { type: 'separator' },
+    // Not in the Microsoft Store copy (lifecycle.mjs: MSIX virtualizes the
+    // Run key). The native pet's menu is built from this template, so the
+    // item leaves its menu too.
+    ...(state.launchAtLoginAvailable === false
+      ? []
+      : [
+          {
+            label: 'Launch at login',
+            type: 'checkbox',
+            checked: state.launchAtLogin,
+            click: (item) =>
+              actions.setLaunchAtLogin(
+                Boolean(item?.checked ?? !state.launchAtLogin)
+              ),
+            offline: { do: 'launch-at-login' }
+          },
+          { type: 'separator' }
+        ]),
     {
       label: 'Quit TracingInsights',
       click: () => actions.quit(),

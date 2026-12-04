@@ -13,6 +13,9 @@
  *   With the native pet in use (`loginTarget`, docs/DESKTOP_PETS_NATIVE_PLAN.md
  *   N4) Windows and Linux start the native pet itself instead; macOS keeps
  *   the app's own login item (a hidden start hands straight off to the pet).
+ *   Not in the Microsoft Store copy (`windowsStore`): MSIX virtualizes the
+ *   Run key, so the item would never run (electron/electron#42016); the tray
+ *   hides it and applyLaunchAtLogin does nothing there.
  * - First-run onboarding (plan §12 #12): the first normal start with no pet
  *   opens the main window on `/settings/pets?welcome=1` instead of `/` — once:
  *   `onboardingShown` is set right after the window is created (the page
@@ -113,6 +116,7 @@ export function linuxAutostartPath({ env, homeDir }) {
  *   notify: (notice: { title: string, body: string }) => void,
  *   ensureTray: () => void,
  *   loginTarget?: () => ({ execPath: string, args: readonly string[] } | null),
+ *   windowsStore?: boolean,
  *   fs?: { mkdirSync: typeof mkdirSync, writeFileSync: typeof writeFileSync, rmSync: typeof rmSync }
  * }} deps
  */
@@ -131,6 +135,7 @@ export function createLifecycle(deps) {
     notify,
     ensureTray,
     loginTarget = () => null,
+    windowsStore = false,
     fs = { mkdirSync, writeFileSync, rmSync }
   } = deps;
   let quitting = false;
@@ -250,6 +255,7 @@ export function createLifecycle(deps) {
 
     /** @param {boolean} enabled */
     applyLaunchAtLogin(enabled) {
+      if (windowsStore) return;
       const target = platform === 'darwin' ? null : loginTarget();
       if (platform === 'linux') {
         const path = linuxAutostartPath({ env, homeDir });
